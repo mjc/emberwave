@@ -80,6 +80,29 @@ pub struct RgbFrame {
     pub data: Vec<u8>,
 }
 
+/// How frame data is uploaded in [`Decoder::time_frame_with`] and
+/// [`Decoder::time_plane_textures`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum TimedUpload {
+    /// Persistent mapped upload buffer (or shared-memory in-place write on
+    /// Apple silicon).
+    #[default]
+    Mapped,
+    /// `Queue::write_buffer`, matching the non-blocking FFI `submit_*` paths.
+    QueueWrite,
+}
+
+/// Options for [`Decoder::time_frame_with`] and [`Decoder::time_plane_textures`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct TimingOptions {
+    /// Time each of the five inverse transform levels in its own compute pass.
+    pub per_level_idwt: bool,
+    /// How the frame's block table and payload are uploaded.
+    pub upload: TimedUpload,
+}
+
 /// What [`Decoder::time_frame`] decodes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -92,16 +115,20 @@ pub enum TimedOutput {
 
 /// GPU time of each stage, measured with timestamp queries.
 ///
-/// Only available on devices that support them, and then only at the
-/// granularity of a pass: all five inverse transform levels are one pass.
+/// Only available on devices that support them. By default the five inverse
+/// transform levels run in one pass; setting `per_level_idwt` in
+/// [`TimingOptions`] splits them into five passes so each level is timed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StageTimings {
     /// Coefficient decoding and dequantisation.
     pub dequant: Duration,
     /// The inverse transform, all levels, including the conversion of the
-    /// planes to 8 bits at the last one.
+    /// planes to 8 bits (or 16-bit normalised planes) at the last one.
     pub idwt: Duration,
+    /// Per-level inverse transform times from coarsest (level 4) to finest
+    /// (level 0), when `per_level_idwt` was requested.
+    pub idwt_levels: Option<[Duration; DECOMPOSITION_LEVELS]>,
     /// Colour conversion, if it was part of the decode.
     pub yuv2rgb: Option<Duration>,
 }
@@ -117,8 +144,16 @@ impl StageTimings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct Timings {
-    /// CPU time to assemble the packets and hand the data to the GPU.
+    /// CPU time to assemble the packets and prepare the GPU submission.
     pub prepare: Duration,
+    /// CPU time spent assembling the frame's packets (`FrameAssembler`).
+    pub assemble: Duration,
+    /// CPU time spent writing the block table and payload into upload/staging memory.
+    pub upload: Duration,
+    /// CPU time spent waiting to acquire `QueueTurns`.
+    pub queue_turn: Duration,
+    /// CPU time spent preparing output bind groups, encoding commands, and submitting.
+    pub submit: Duration,
     /// Wall-clock time from encoding the GPU work until it was done. When the
     /// picture is read back this includes that.
     pub gpu_wall: Duration,
@@ -147,9 +182,9 @@ struct ColorResources {
     grid: (u32, u32),
 }
 
-/// Stages that are timed: dequantisation, the inverse transform and the
-/// colour conversion, one pass each.
-const TIMED_STAGES: u32 = 3;
+/// Maximum number of timed stages: dequantisation, up to five inverse transform
+/// passes (one per level), and the colour conversion.
+const TIMED_STAGES: u32 = 2 + DECOMPOSITION_LEVELS as u32;
 
 /// Quad bindings for an upload slot. `None` on the portable path.
 fn quad_bind<'a>(
@@ -600,6 +635,7 @@ struct PassOptions<'a> {
     conceal: bool,
     queries: Option<&'a StageQueries>,
     packed_fast: Option<&'a PlaneFill>,
+    per_level_idwt: bool,
 }
 
 /// Decodes PyroWave frames of one size and chroma format on the GPU.
@@ -1292,8 +1328,20 @@ impl Decoder {
     /// supports them.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn time_frame(&mut self, frame: &[u8], output: TimedOutput) -> Result<Timings, GpuError> {
+        self.time_frame_with(frame, output, TimingOptions::default())
+    }
+
+    /// Like [`time_frame`](Self::time_frame), with explicit [`TimingOptions`]
+    /// for per-level `idwt` timestamps and upload mode selection.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn time_frame_with(
+        &mut self,
+        frame: &[u8],
+        output: TimedOutput,
+        options: TimingOptions,
+    ) -> Result<Timings, GpuError> {
         let start = Instant::now();
-        self.assemble_complete(frame, true)?;
+        self.assemble_complete(frame, options.upload == TimedUpload::Mapped)?;
         let assembled = start.elapsed();
 
         let color = match output {
@@ -1304,7 +1352,33 @@ impl Decoder {
             color.as_ref(),
             Read::Nothing,
             None,
-            true,
+            Some(options),
+            assembled,
+            &mut |_| {},
+        )
+    }
+
+    /// Decodes one complete frame into caller-provided Y, Cb and Cr plane
+    /// textures (`R8Unorm` or `R16Unorm`) and waits for the GPU, returning
+    /// per-stage CPU and GPU timings.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn time_plane_textures(
+        &mut self,
+        frame: &[u8],
+        targets: [&wgpu::TextureView; 3],
+        options: TimingOptions,
+    ) -> Result<Timings, GpuError> {
+        self.check_device()?;
+        self.check_plane_targets(targets)?;
+        let start = Instant::now();
+        self.assemble_complete(frame, options.upload == TimedUpload::Mapped)?;
+        let assembled = start.elapsed();
+
+        self.run_gpu(
+            None,
+            Read::Planes(targets),
+            None,
+            Some(options),
             assembled,
             &mut |_| {},
         )
@@ -1398,7 +1472,7 @@ impl Decoder {
             Some(color),
             Read::Texture(target),
             None,
-            false,
+            None,
             Duration::ZERO,
             &mut |_| {},
         )?;
@@ -1516,7 +1590,7 @@ impl Decoder {
             None,
             Read::Planes(targets),
             Some(fill),
-            false,
+            None,
             Duration::ZERO,
             &mut |_| {},
         )?;
@@ -2125,7 +2199,7 @@ impl Decoder {
             Some(color),
             Read::Rgb,
             None,
-            false,
+            None,
             Duration::ZERO,
             &mut |rgba| {
                 rgba_to_rgb(rgba, &mut data);
@@ -2152,20 +2226,13 @@ impl Decoder {
         mut row: impl FnMut(Component, u32, &[u8]),
     ) -> Result<(), GpuError> {
         let planes = self.packed_planes();
-        self.run_gpu(
-            None,
-            Read::Yuv,
-            None,
-            false,
-            Duration::ZERO,
-            &mut |packed| {
-                for (component, plane) in Component::ALL.into_iter().zip(&planes) {
-                    for (index, samples) in plane.rows(packed).enumerate() {
-                        row(component, index as u32, samples);
-                    }
+        self.run_gpu(None, Read::Yuv, None, None, Duration::ZERO, &mut |packed| {
+            for (component, plane) in Component::ALL.into_iter().zip(&planes) {
+                for (index, samples) in plane.rows(packed).enumerate() {
+                    row(component, index as u32, samples);
                 }
-            },
-        )?;
+            }
+        })?;
         Ok(())
     }
 
@@ -2184,7 +2251,7 @@ impl Decoder {
             Some(color),
             Read::Rgb,
             None,
-            false,
+            None,
             Duration::ZERO,
             &mut |rgba| {
                 for (index, pixels) in rgba.chunks_exact(width * 4).enumerate() {
@@ -2233,13 +2300,13 @@ impl Decoder {
         color: Option<&ColorParams>,
         read: Read<'_>,
         prepared_planes: Option<PreparedPlanes>,
-        timed: bool,
+        timing: Option<TimingOptions>,
         assembled_in: Duration,
         consume: &mut dyn FnMut(&[u8]),
     ) -> Result<Timings, GpuError> {
         self.check_device()?;
         let outcome =
-            self.run_gpu_on_device(color, read, prepared_planes, timed, assembled_in, consume);
+            self.run_gpu_on_device(color, read, prepared_planes, timing, assembled_in, consume);
         // The device can be lost while the frame is on it, and wgpu tells
         // during the wait, or for a destroyed device when it is next polled.
         // Whatever failed then is the loss, and whatever came back is not to
@@ -2258,26 +2325,49 @@ impl Decoder {
         color: Option<&ColorParams>,
         read: Read<'_>,
         prepared_planes: Option<PreparedPlanes>,
-        timed: bool,
+        timing: Option<TimingOptions>,
         assembled_in: Duration,
         consume: &mut dyn FnMut(&[u8]),
     ) -> Result<Timings, GpuError> {
+        let timing_opts = timing.unwrap_or_default();
         let prepare_start = Instant::now();
         self.compile_concealment()?;
         let conceal = self.will_conceal();
+        let write_direct = timing_opts.upload == TimedUpload::Mapped;
         let turns = self.turns.clone();
         let prepared_fill_ref = prepared_planes.as_ref().map(|p| &*p.fill);
         let target_kind = self.fast_target_kind(read, prepared_fill_ref);
         let use_quad = target_kind != FastTargetKind::None;
-        self.prepare_dequant_work(use_quad, conceal, true);
-        self.prepare_fast_tiles(target_kind, conceal, true);
-        let prepared = self.upload_mapped(false, conceal)?;
-        // The decode makes command buffers from here to its submission, and
-        // takes its turn at them (decision D60); the upload above waits for
-        // the GPU only if an earlier frame is still in flight.
-        let mut recording = take_turn(turns.as_deref(), &self.device, &self.queue);
-        let slot_index = prepared.slot_index;
-        let tile_source = self.tile_binding_key_for_upload(Some(prepared));
+        self.prepare_dequant_work(use_quad, conceal, write_direct);
+        let (prepared_upload, upload, queue_turn, mut recording) = match timing_opts.upload {
+            TimedUpload::Mapped => {
+                self.prepare_fast_tiles(target_kind, conceal, true);
+                let upload_start = Instant::now();
+                let prepared = self.upload_mapped(false, conceal)?;
+                let upload = upload_start.elapsed();
+                // The decode makes command buffers from here to its submission, and
+                // takes its turn at them (decision D60); the upload above waits for
+                // the GPU only if an earlier frame is still in flight.
+                let turn_start = Instant::now();
+                let recording = take_turn(turns.as_deref(), &self.device, &self.queue);
+                let queue_turn = turn_start.elapsed();
+                (Some(prepared), upload, queue_turn, recording)
+            }
+            TimedUpload::QueueWrite => {
+                self.prepare_queue_write()?;
+                let turn_start = Instant::now();
+                let recording = take_turn(turns.as_deref(), &self.device, &self.queue);
+                let queue_turn = turn_start.elapsed();
+                self.prepare_fast_tiles(target_kind, conceal, false);
+                let upload_start = Instant::now();
+                self.upload(conceal)?;
+                let upload = upload_start.elapsed();
+                (None, upload, queue_turn, recording)
+            }
+        };
+        let slot_index = prepared_upload.map_or(0, |p| p.slot_index);
+        let tile_source = self.tile_binding_key_for_upload(prepared_upload);
+        let submit_prep_start = Instant::now();
         let output = self.prepare_output(color, read, prepared_planes, tile_source)?;
         let packed_fast = if target_kind == FastTargetKind::Packed {
             Some(self.packed_fill_cached(tile_source)?)
@@ -2285,6 +2375,7 @@ impl Decoder {
             None
         };
         let conceal = self.prepare_concealment(slot_index, use_quad)?;
+        let submit_prep = submit_prep_start.elapsed();
         let prepare = assembled_in + prepare_start.elapsed();
 
         self.make_readback(read)?;
@@ -2302,8 +2393,9 @@ impl Decoder {
             }),
         };
 
-        let queries = self.timestamps.as_ref().filter(|_| timed);
+        let queries = self.timestamps.as_ref().filter(|_| timing.is_some());
         let gpu_start = Instant::now();
+        let encode_start = Instant::now();
         let encode_and_submit = || {
             let mut encoder = self
                 .device
@@ -2311,7 +2403,9 @@ impl Decoder {
                     label: Some("decode"),
                 });
 
-            self.encode_staging_copies(&mut encoder, prepared);
+            if let Some(prepared) = prepared_upload {
+                self.encode_staging_copies(&mut encoder, prepared);
+            }
             self.encode_passes(
                 &mut encoder,
                 PassOptions {
@@ -2320,6 +2414,7 @@ impl Decoder {
                     conceal,
                     queries,
                     packed_fast: packed_fast.as_deref(),
+                    per_level_idwt: timing_opts.per_level_idwt,
                 },
                 &output,
             );
@@ -2336,9 +2431,13 @@ impl Decoder {
         };
         recording.submitted();
         self.direct_slot = None;
-        self.uploads
-            .begin_remap(prepared.slot_index, prepared.remap_table, submission);
+        if let Some(prepared) = prepared_upload {
+            self.uploads
+                .begin_remap(prepared.slot_index, prepared.remap_table, submission);
+        }
         drop(recording);
+        let submit_dur = submit_prep + encode_start.elapsed();
+
         // The wait for the frame polls the device, which records a loss. A
         // device lost by then ran the frame in part or not at all, and its
         // bytes are not the picture: run_gpu reports the loss instead.
@@ -2362,9 +2461,11 @@ impl Decoder {
         readback_result?;
         let gpu_wall = gpu_start.elapsed();
 
-        let stages = if timed {
+        let stages = if timing.is_some() {
             match &self.timestamps {
-                Some(q) => self.read_stage_timings(q, color.is_some())?,
+                Some(q) => {
+                    self.read_stage_timings(q, color.is_some(), timing_opts.per_level_idwt)?
+                }
                 None => None,
             }
         } else {
@@ -2374,6 +2475,10 @@ impl Decoder {
         self.assembler.mark_frame_decoded();
         Ok(Timings {
             prepare,
+            assemble: assembled_in,
+            upload,
+            queue_turn,
+            submit: submit_dur,
             gpu_wall,
             stages,
         })
@@ -3872,6 +3977,7 @@ impl Decoder {
                 conceal,
                 queries: None,
                 packed_fast: packed_fast.as_deref(),
+                per_level_idwt: false,
             },
             &output,
         );
@@ -3950,6 +4056,7 @@ impl Decoder {
                     conceal,
                     queries: None,
                     packed_fast: packed_fast.as_deref(),
+                    per_level_idwt: false,
                 },
                 &output,
             );
@@ -4261,6 +4368,7 @@ impl Decoder {
             conceal,
             queries,
             packed_fast,
+            per_level_idwt,
         } = opts;
         let idwt_fill = packed_fast.or(match output {
             Output::Planes(fill) => Some(&**fill),
@@ -4331,7 +4439,15 @@ impl Decoder {
             }
         }
 
-        if self.texture_idwt && fast_dequant {
+        if per_level_idwt {
+            for (index, stage) in self.idwt_stages.iter().enumerate() {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("idwt level"),
+                    timestamp_writes: writes(1 + index as u32),
+                });
+                self.dispatch_idwt(&mut pass, index, stage, idwt_fill);
+            }
+        } else if self.texture_idwt && fast_dequant {
             // A storage write is not visible to a sample in the same pass.
             // Each level stores the lowpass the next one samples, so each
             // level is its own pass. The timestamp still covers the whole
@@ -4370,9 +4486,14 @@ impl Decoder {
         }
 
         if let (true, Some(resources)) = (rgb, self.color.as_ref()) {
+            let rgb_slot = if per_level_idwt {
+                1 + DECOMPOSITION_LEVELS as u32
+            } else {
+                2
+            };
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("yuv2rgb"),
-                timestamp_writes: writes(2),
+                timestamp_writes: writes(rgb_slot),
             });
             pass.set_pipeline(&self.pipelines.yuv2rgb.pipeline);
             pass.set_bind_group(0, &resources.bind_group, &[]);
@@ -4628,18 +4749,49 @@ impl Decoder {
         &self,
         queries: &StageQueries,
         with_rgb: bool,
+        per_level_idwt: bool,
     ) -> Result<Option<StageTimings>, GpuError> {
-        let Some(stages) = queries.read(&self.device, &self.queue, self.turns.as_deref())? else {
+        let count = if per_level_idwt {
+            1 + DECOMPOSITION_LEVELS as u32 + u32::from(with_rgb)
+        } else {
+            2 + u32::from(with_rgb)
+        };
+        let Some(stages) =
+            queries.read_count(&self.device, &self.queue, self.turns.as_deref(), count)?
+        else {
             return Ok(None);
         };
-        Ok(match (stages[0], stages[1]) {
-            (Some(dequant), Some(idwt)) => Some(StageTimings {
+        let Some(dequant) = stages[0] else {
+            return Ok(None);
+        };
+        if per_level_idwt {
+            let mut levels = [Duration::ZERO; DECOMPOSITION_LEVELS];
+            for (slot, level_dur) in levels.iter_mut().enumerate() {
+                let Some(dur) = stages[1 + slot] else {
+                    return Ok(None);
+                };
+                *level_dur = dur;
+            }
+            let idwt = levels.iter().copied().sum();
+            let yuv2rgb = if with_rgb {
+                stages[1 + DECOMPOSITION_LEVELS]
+            } else {
+                None
+            };
+            Ok(Some(StageTimings {
                 dequant,
                 idwt,
+                idwt_levels: Some(levels),
+                yuv2rgb,
+            }))
+        } else {
+            Ok(stages[1].map(|idwt| StageTimings {
+                dequant,
+                idwt,
+                idwt_levels: None,
                 yuv2rgb: if with_rgb { stages[2] } else { None },
-            }),
-            _ => None,
-        })
+            }))
+        }
     }
 
     /// Reads one band of the wavelet pyramid back, row-major with the width
@@ -5764,7 +5916,7 @@ mod tests {
                 .unwrap();
             let mut packed = Vec::new();
             decoder
-                .run_gpu(None, Read::Yuv, None, false, Duration::ZERO, &mut |bytes| {
+                .run_gpu(None, Read::Yuv, None, None, Duration::ZERO, &mut |bytes| {
                     packed = bytes.to_vec();
                 })
                 .unwrap();
@@ -5823,7 +5975,7 @@ mod tests {
                     color.as_ref(),
                     read,
                     None,
-                    false,
+                    None,
                     Duration::ZERO,
                     &mut |_| {
                         handed_out += 1;
