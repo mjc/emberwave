@@ -1359,6 +1359,28 @@ const char *emberwave_context_adapter(const struct EmberwaveContext *context);
 enum EmberwaveStatus emberwave_context_info(const struct EmberwaveContext *context,
                                             struct EmberwaveContextInfo *info);
 
+// Loads a Vulkan/driver pipeline cache from `path` onto `context` before
+// decoders or encoders are created. Missing files and devices without
+// `PIPELINE_CACHE` support succeed with `EMBERWAVE_STATUS_OK`.
+//
+// # Safety
+//
+// `context` is `NULL` or a live context that no other thread is currently
+// using, and `path` is `NULL` or points to a NUL-terminated UTF-8 file path.
+enum EmberwaveStatus emberwave_context_load_pipeline_cache_file(struct EmberwaveContext *context,
+                                                                const char *path);
+
+// Atomically saves `context`'s pipeline cache to `path` after pipelines have
+// been compiled. Does nothing and returns `EMBERWAVE_STATUS_OK` when no
+// pipeline cache is attached or its serialized data is empty.
+//
+// # Safety
+//
+// `context` is `NULL` or a live context, and `path` is `NULL` or points to a
+// NUL-terminated UTF-8 file path.
+enum EmberwaveStatus emberwave_context_save_pipeline_cache_file(const struct EmberwaveContext *context,
+                                                                const char *path);
+
 // Creates a decoder on `context` for pictures of `width` x `height` pixels
 // in the chroma format `chroma`, an `EMBERWAVE_CHROMA_*` value. Width and
 // height are from 1 to 16384, and even for 4:2:0; other sizes give

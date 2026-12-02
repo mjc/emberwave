@@ -649,6 +649,7 @@ pub struct Decoder {
     idwt_planes: Option<Arc<Stage>>,
     r16_planes: bool,
     r16_plane_pipeline: R16PlanePipeline,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     shader_f16: bool,
     native_f16: bool,
     subgroup_quads: bool,
@@ -834,11 +835,16 @@ impl Decoder {
         // during a turn and submitted at once, so that a decoder not yet
         // used holds none of its command buffers (decision D60).
         let turn = take_turn(context.turns.as_deref(), &device, &queue);
+        let pipeline_cache = context.pipeline_cache().cloned();
         let r16_plane_pipeline = context.r16_plane_pipeline();
         let quad_dequant = if texture_idwt {
-            Some(r16_plane_pipeline.get_quad_dequant(&device, subgroup_quads)?)
+            Some(r16_plane_pipeline.get_quad_dequant(
+                &device,
+                pipeline_cache.as_ref(),
+                subgroup_quads,
+            )?)
         } else if fast_tiles {
-            Some(r16_plane_pipeline.get_quad_dequant_buffer(&device)?)
+            Some(r16_plane_pipeline.get_quad_dequant_buffer(&device, pipeline_cache.as_ref())?)
         } else {
             None
         };
@@ -846,6 +852,7 @@ impl Decoder {
             let stores = if context.stores_planes() {
                 let _ = r16_plane_pipeline.get_r8_texture(
                     &device,
+                    pipeline_cache.as_ref(),
                     native_f16,
                     subgroup_quads,
                     texture_wg128,
@@ -854,6 +861,7 @@ impl Decoder {
             } else {
                 let _ = r16_plane_pipeline.get_packed_texture(
                     &device,
+                    pipeline_cache.as_ref(),
                     native_f16,
                     subgroup_quads,
                     texture_wg128,
@@ -862,6 +870,7 @@ impl Decoder {
             };
             let _ = r16_plane_pipeline.get_texture_coarse(
                 &device,
+                pipeline_cache.as_ref(),
                 native_f16,
                 subgroup_quads,
                 texture_wg128,
@@ -876,12 +885,14 @@ impl Decoder {
             if texture_idwt {
                 let _ = r16_plane_pipeline.get_texture(
                     &device,
+                    pipeline_cache.as_ref(),
                     native_f16,
                     subgroup_quads,
                     texture_wg128,
                 )?;
             } else {
-                let _ = r16_plane_pipeline.get_buffer(&device, shader_f16)?;
+                let _ =
+                    r16_plane_pipeline.get_buffer(&device, pipeline_cache.as_ref(), shader_f16)?;
             }
         }
         let tile_capacity_bytes = tile_plan
@@ -1194,6 +1205,7 @@ impl Decoder {
                 idwt_planes,
                 r16_planes,
                 r16_plane_pipeline,
+                pipeline_cache,
                 shader_f16,
                 native_f16,
                 subgroup_quads,
@@ -1822,7 +1834,8 @@ impl Decoder {
     fn compile_concealment(&self) -> Result<(), GpuError> {
         if self.concealment && self.assembler.received_blocks() < self.assembler.total_blocks() {
             if self.conceal.is_none() {
-                self.conceal_pipeline.get(&self.device)?;
+                self.conceal_pipeline
+                    .get(&self.device, self.pipeline_cache.as_ref())?;
             }
             if self.fast.is_some()
                 && self
@@ -1830,8 +1843,11 @@ impl Decoder {
                     .as_ref()
                     .is_none_or(|conceal| conceal.quad_pipeline.is_none())
             {
-                self.conceal_pipeline
-                    .get_quads(&self.device, self.texture_idwt)?;
+                self.conceal_pipeline.get_quads(
+                    &self.device,
+                    self.pipeline_cache.as_ref(),
+                    self.texture_idwt,
+                )?;
             }
         }
         Ok(())
@@ -1890,9 +1906,11 @@ impl Decoder {
                 .as_ref()
                 .is_some_and(|c| c.quad_pipeline.is_none());
             if needs_quad {
-                let stage = self
-                    .conceal_pipeline
-                    .get_quads(&self.device, self.texture_idwt)?;
+                let stage = self.conceal_pipeline.get_quads(
+                    &self.device,
+                    self.pipeline_cache.as_ref(),
+                    self.texture_idwt,
+                )?;
                 if let Some(resources) = &mut self.conceal {
                     resources.quad_pipeline = Some(stage.pipeline.clone());
                     resources.quad_layout = Some(stage.layout.clone());
@@ -1958,12 +1976,15 @@ impl Decoder {
     /// The copy of the coarsest level, the parameters and the bind group layout
     /// of the concealment, with the context's pipeline.
     fn make_conceal(&self) -> Result<ConcealResources, GpuError> {
-        let stage = self.conceal_pipeline.get(&self.device)?;
+        let stage = self
+            .conceal_pipeline
+            .get(&self.device, self.pipeline_cache.as_ref())?;
         let quad_stage = if self.fast.is_some() {
-            Some(
-                self.conceal_pipeline
-                    .get_quads(&self.device, self.texture_idwt)?,
-            )
+            Some(self.conceal_pipeline.get_quads(
+                &self.device,
+                self.pipeline_cache.as_ref(),
+                self.texture_idwt,
+            )?)
         } else {
             None
         };
@@ -2460,9 +2481,11 @@ impl Decoder {
         };
 
         if format == PLANE_FORMAT_R16 {
-            let stage = self
-                .r16_plane_pipeline
-                .get_buffer(&self.device, self.shader_f16)?;
+            let stage = self.r16_plane_pipeline.get_buffer(
+                &self.device,
+                self.pipeline_cache.as_ref(),
+                self.shader_f16,
+            )?;
             return build_bind_groups(&stage, "idwt planes r16").map_err(|error| match error {
                 ScopedError::Validation(message) => GpuError::Texture(format!(
                     "a target view is unsuitable for 16-bit plane stores: {message}"
@@ -2489,12 +2512,14 @@ impl Decoder {
         if self.texture_idwt && self.fast.is_some() {
             let stages = self.r16_plane_pipeline.get_r8_texture(
                 &self.device,
+                self.pipeline_cache.as_ref(),
                 self.native_f16,
                 self.subgroup_quads,
                 self.texture_wg128,
             )?;
             let coarse_stages = self.r16_plane_pipeline.get_texture_coarse(
                 &self.device,
+                self.pipeline_cache.as_ref(),
                 self.native_f16,
                 self.subgroup_quads,
                 self.texture_wg128,
@@ -2619,12 +2644,14 @@ impl Decoder {
         if self.texture_idwt {
             let texture_stages = self.r16_plane_pipeline.get_texture(
                 &self.device,
+                self.pipeline_cache.as_ref(),
                 self.native_f16,
                 self.subgroup_quads,
                 self.texture_wg128,
             )?;
             let coarse_stages = self.r16_plane_pipeline.get_texture_coarse(
                 &self.device,
+                self.pipeline_cache.as_ref(),
                 self.native_f16,
                 self.subgroup_quads,
                 self.texture_wg128,
@@ -2668,9 +2695,11 @@ impl Decoder {
                     ScopedError::Device(error) => error,
                 });
         }
-        let stage = self
-            .r16_plane_pipeline
-            .get_buffer(&self.device, self.shader_f16)?;
+        let stage = self.r16_plane_pipeline.get_buffer(
+            &self.device,
+            self.pipeline_cache.as_ref(),
+            self.shader_f16,
+        )?;
         let fast = self.fast.as_ref().expect("fast r16 tiles");
         let (tile_buffer, tile_base_offset) = match tile_source {
             TileBindingKey::SharedTileIds => (&fast.tile_ids, 0),
@@ -2968,12 +2997,14 @@ impl Decoder {
         }
         let packed_stages = self.r16_plane_pipeline.get_packed_texture(
             &self.device,
+            self.pipeline_cache.as_ref(),
             self.native_f16,
             self.subgroup_quads,
             self.texture_wg128,
         )?;
         let coarse_stages = self.r16_plane_pipeline.get_texture_coarse(
             &self.device,
+            self.pipeline_cache.as_ref(),
             self.native_f16,
             self.subgroup_quads,
             self.texture_wg128,
@@ -4069,7 +4100,7 @@ impl Decoder {
                 "there is no RGB picture to draw".to_owned(),
             ));
         };
-        let pipeline = DrawPipeline::new(&self.device, format)?;
+        let pipeline = DrawPipeline::new(&self.device, format, self.pipeline_cache.as_ref())?;
         let size = [self.layout().width(), self.layout().height(), 0, 0];
         let bind_group = with_error_scope(&self.device, || {
             let picture = uniform_buffer(&self.device, &self.queue, "picture size", &size);
