@@ -109,6 +109,14 @@ pub struct GpuArgs {
     /// Select the first GPU adapter whose name contains this substring
     #[arg(long)]
     pub adapter: Option<String>,
+
+    /// Attach the Vulkan HOST_CACHED UMA upload allocator when supported
+    #[arg(long)]
+    pub cached_uma: bool,
+
+    /// Load and save a disk-backed Vulkan pipeline cache file
+    #[arg(long)]
+    pub pipeline_cache: Option<std::path::PathBuf>,
 }
 
 impl GpuArgs {
@@ -141,6 +149,12 @@ impl GpuArgs {
         options.timestamps = timestamps;
 
         let mut context = GpuContext::new_matching(&options, self.adapter.as_deref())?;
+        if self.cached_uma {
+            context = emberwave_ffi::attach_vulkan_cached_uma(context);
+        }
+        if let Some(path) = &self.pipeline_cache {
+            context = emberwave_ffi::attach_vulkan_pipeline_cache_file(context, path);
+        }
         if queue_turns {
             context = context.with_queue_turns(Arc::new(QueueTurns::new()));
         }

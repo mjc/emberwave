@@ -1319,6 +1319,27 @@ impl Decoder {
         self.decode_assembled_rgb(color)
     }
 
+    /// Decodes one complete frame from pre-split record spans.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn decode_spans(&mut self, spans: &[&[u8]]) -> Result<Frame, GpuError> {
+        self.assemble_complete_spans(spans, true)?;
+        self.decode_assembled()
+    }
+
+    /// Decodes one complete frame from pre-split record spans and converts
+    /// it to RGB on the GPU.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn decode_spans_rgb(
+        &mut self,
+        spans: &[&[u8]],
+        color: &ColorParams,
+    ) -> Result<RgbFrame, GpuError> {
+        self.assemble_complete_spans(spans, true)?;
+        self.decode_assembled_rgb(color)
+    }
+
     /// Decodes one complete frame and waits for the GPU without reading the
     /// picture back, which is what a player does: the picture stays in GPU
     /// memory. Returns where the time went, for benchmarks.
@@ -1358,6 +1379,34 @@ impl Decoder {
         )
     }
 
+    /// Like [`time_frame_with`](Self::time_frame_with), assembling from record
+    /// spans via [`push_record_spans`](Self::push_record_spans).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn time_spans_with(
+        &mut self,
+        spans: &[&[u8]],
+        output: TimedOutput,
+        options: TimingOptions,
+    ) -> Result<Timings, GpuError> {
+        let start = Instant::now();
+        self.assemble_complete_spans(spans, options.upload == TimedUpload::Mapped)?;
+        let assembled = start.elapsed();
+
+        let color = match output {
+            TimedOutput::Yuv => None,
+            TimedOutput::Rgb(color) => Some(color),
+        };
+        self.run_gpu(
+            color.as_ref(),
+            Read::Nothing,
+            None,
+            Some(options),
+            assembled,
+            &mut |_| {},
+        )
+    }
+
     /// Decodes one complete frame into caller-provided Y, Cb and Cr plane
     /// textures (`R8Unorm` or `R16Unorm`) and waits for the GPU, returning
     /// per-stage CPU and GPU timings.
@@ -1372,6 +1421,32 @@ impl Decoder {
         self.check_plane_targets(targets)?;
         let start = Instant::now();
         self.assemble_complete(frame, options.upload == TimedUpload::Mapped)?;
+        let assembled = start.elapsed();
+
+        self.run_gpu(
+            None,
+            Read::Planes(targets),
+            None,
+            Some(options),
+            assembled,
+            &mut |_| {},
+        )
+    }
+
+    /// Like [`time_plane_textures`](Self::time_plane_textures), assembling from
+    /// record spans via [`push_record_spans`](Self::push_record_spans).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn time_spans_plane_textures(
+        &mut self,
+        spans: &[&[u8]],
+        targets: [&wgpu::TextureView; 3],
+        options: TimingOptions,
+    ) -> Result<Timings, GpuError> {
+        self.check_device()?;
+        self.check_plane_targets(targets)?;
+        let start = Instant::now();
+        self.assemble_complete_spans(spans, options.upload == TimedUpload::Mapped)?;
         let assembled = start.elapsed();
 
         self.run_gpu(
@@ -2278,6 +2353,33 @@ impl Decoder {
             let _ = use_direct;
             self.assembler.push_packet(frame)?;
         }
+        self.finish_assemble_complete()
+    }
+
+    /// Discards what was assembled and takes `spans` as a complete frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assemble_complete_spans(
+        &mut self,
+        spans: &[&[u8]],
+        use_direct: bool,
+    ) -> Result<(), GpuError> {
+        self.assembler.clear();
+        self.direct_slot = None;
+        #[cfg(target_endian = "little")]
+        if use_direct && self.direct_uma_assembly {
+            self.push_record_spans_direct(spans, false)?;
+        } else {
+            self.assembler.push_record_spans(spans)?;
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let _ = use_direct;
+            self.assembler.push_record_spans(spans)?;
+        }
+        self.finish_assemble_complete()
+    }
+
+    fn finish_assemble_complete(&self) -> Result<(), GpuError> {
         if self.assembler.is_ready(false) {
             Ok(())
         } else {

@@ -73,6 +73,10 @@ pub struct Args {
     #[arg(long)]
     readback: bool,
 
+    /// Split each frame packet into spans of this many bytes before pushing via push_record_spans
+    #[arg(long)]
+    span_bytes: Option<usize>,
+
     /// Print the result as JSON
     #[arg(long)]
     json: bool,
@@ -194,6 +198,9 @@ pub fn run(args: &Args) -> Result<()> {
     if args.frames == Some(0) {
         return Err("--frames must be at least 1".into());
     }
+    if args.span_bytes == Some(0) {
+        return Err("--span-bytes must be at least 1".into());
+    }
     if args.readback && matches!(args.output, Output::R8 | Output::R16) {
         return Err("--readback is only supported with --output yuv or --output rgb".into());
     }
@@ -243,11 +250,47 @@ pub fn run(args: &Args) -> Result<()> {
     };
 
     let count = args.frames.unwrap_or(frames.len());
+    let mut span_scratch: Vec<&[u8]> = Vec::new();
 
     // Decodes frame `i` (the file's frames in turn) and returns the timings.
     let mut decode = |i: usize| -> Result<Timings> {
         let frame = frames[i % frames.len()];
-        if args.readback {
+        if let Some(span_bytes) = args.span_bytes.filter(|&n| n > 0) {
+            span_scratch.clear();
+            span_scratch.extend(frame.chunks(span_bytes));
+            if args.readback {
+                let start = Instant::now();
+                match args.output {
+                    Output::Yuv => {
+                        decoder.decode_spans(&span_scratch)?;
+                    }
+                    Output::Rgb => {
+                        decoder.decode_spans_rgb(&span_scratch, &color)?;
+                    }
+                    Output::R8 | Output::R16 => unreachable!("checked above"),
+                }
+                Ok({
+                    let mut timings = Timings::default();
+                    timings.prepare = start.elapsed();
+                    timings.gpu_wall = Duration::ZERO;
+                    timings.stages = None;
+                    timings
+                })
+            } else if let Some(views) = plane_views.as_ref() {
+                Ok(decoder.time_spans_plane_textures(
+                    &span_scratch,
+                    views.each_ref(),
+                    timing_options,
+                )?)
+            } else {
+                let output = match args.output {
+                    Output::Yuv => TimedOutput::Yuv,
+                    Output::Rgb => TimedOutput::Rgb(color),
+                    Output::R8 | Output::R16 => unreachable!("handled by plane_views"),
+                };
+                Ok(decoder.time_spans_with(&span_scratch, output, timing_options)?)
+            }
+        } else if args.readback {
             let start = Instant::now();
             match args.output {
                 Output::Yuv => {
@@ -278,6 +321,14 @@ pub fn run(args: &Args) -> Result<()> {
     };
 
     let warmup = warm_up(args.warmup, args.warmup_seconds, |i| decode(i).map(drop))?;
+    if let Some(cache_path) = &args.gpu.pipeline_cache {
+        if let Err(error) = emberwave_ffi::save_vulkan_pipeline_cache_file(&context, cache_path) {
+            err!(
+                "warning: failed to save pipeline cache to {}: {error}",
+                cache_path.display()
+            );
+        }
+    }
 
     let mut total = Series::new("total");
     let mut assemble = Series::new("cpu assemble");
