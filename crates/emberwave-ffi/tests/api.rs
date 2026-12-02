@@ -244,6 +244,10 @@ fn bad_arguments_are_errors_with_a_message_not_crashes() {
             emberwave_decoder_push_packet(ptr::null_mut(), bytes.as_ptr(), 8),
             EmberwaveStatus::InvalidArgument
         );
+        assert_eq!(
+            emberwave_decoder_push_spans(ptr::null_mut(), ptr::null(), 0),
+            EmberwaveStatus::InvalidArgument
+        );
         assert!(!emberwave_decoder_is_ready(ptr::null(), 1));
         assert_eq!(
             emberwave_decoder_set_partial_share(ptr::null_mut(), 0.5),
@@ -1394,6 +1398,118 @@ fn a_decoder_tells_what_arrived_and_a_context_its_gpu() {
             emberwave_decoder_reception(decoder, &mut short),
             EmberwaveStatus::InvalidArgument
         );
+        emberwave_decoder_destroy(decoder);
+        emberwave_context_destroy(context);
+    }
+}
+
+#[test]
+fn push_spans_decodes_frames_with_padding_and_arbitrary_splits() {
+    let Some(context) = context() else {
+        return;
+    };
+    let bytes = testdata("noise_192x136_420.pwv1");
+    let decoder = decoder_for(context, &bytes);
+    let mut info = EmberwaveFrameInfo::default();
+    // SAFETY: a live decoder.
+    unsafe {
+        assert_eq!(
+            emberwave_decoder_info(decoder, &mut info),
+            EmberwaveStatus::Ok
+        );
+    }
+
+    let rust_context = GpuContext::new(&GpuOptions::from_env().unwrap_or_default()).unwrap();
+    let header = *Pwv1File::parse(&bytes).unwrap().header();
+    let mut rust = Decoder::new(
+        &rust_context,
+        header.stream.width,
+        header.stream.height,
+        header.stream.chroma,
+    )
+    .unwrap();
+
+    // Bad span arguments keep an empty decoder clean without crashing.
+    // SAFETY: decoder is live; bad inputs test argument validation.
+    unsafe {
+        assert_eq!(
+            emberwave_decoder_push_spans(decoder, ptr::null(), 0),
+            EmberwaveStatus::Ok
+        );
+        assert_eq!(
+            emberwave_decoder_push_spans(decoder, ptr::null(), 1),
+            EmberwaveStatus::InvalidArgument
+        );
+        let null_span = EmberwaveSpan {
+            data: ptr::null(),
+            size: 4,
+        };
+        assert_eq!(
+            emberwave_decoder_push_spans(decoder, &null_span, 1),
+            EmberwaveStatus::InvalidArgument
+        );
+    }
+
+    let padding = [
+        0xFFu8, 0xFF, 0xFF, 0xFF, // marker
+        0x02, 0x00, 0x00, 0x00, // words = 2
+        0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44,
+    ];
+    for (idx, frame) in frames(&bytes).into_iter().enumerate() {
+        let mut padded = Vec::with_capacity(padding.len() * 2 + frame.len());
+        padded.extend_from_slice(&padding);
+        padded.extend_from_slice(frame);
+        padded.extend_from_slice(&padding);
+
+        // Alternate small-chunk count (exercising stack path <= 64) and > 64 spans.
+        let chunk_size = if idx % 2 == 0 {
+            padded.len().div_ceil(16).max(1)
+        } else {
+            padded.len().div_ceil(96).max(1)
+        };
+        let spans: Vec<EmberwaveSpan> = padded
+            .chunks(chunk_size)
+            .map(|c| EmberwaveSpan {
+                data: c.as_ptr(),
+                size: c.len(),
+            })
+            .collect();
+
+        let (width, height) = (info.width as usize, info.height as usize);
+        let (chroma_width, chroma_height) =
+            (info.chroma_width as usize, info.chroma_height as usize);
+        let mut targets = [
+            Target::new(width, height, 4),
+            Target::new(chroma_width, chroma_height, 4),
+            Target::new(chroma_width, chroma_height, 4),
+        ];
+
+        // SAFETY: decoder is live and spans/targets are valid for the calls.
+        unsafe {
+            assert_eq!(
+                emberwave_decoder_push_spans(decoder, spans.as_ptr(), spans.len()),
+                EmberwaveStatus::Ok,
+                "{}",
+                last_error()
+            );
+            assert!(emberwave_decoder_is_ready(decoder, 0));
+            let [y, cb, cr] = &mut targets;
+            assert_eq!(
+                emberwave_decoder_decode_yuv(decoder, y.plane(), cb.plane(), cr.plane()),
+                EmberwaveStatus::Ok,
+                "{}",
+                last_error()
+            );
+        }
+
+        let expected = rust.decode(frame).unwrap();
+        for (target, plane) in targets.iter().zip(&expected.planes) {
+            assert_eq!(target.rows(), plane.data, "frame {idx}");
+        }
+    }
+
+    // SAFETY: live handles destroyed once.
+    unsafe {
         emberwave_decoder_destroy(decoder);
         emberwave_context_destroy(context);
     }

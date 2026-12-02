@@ -1,13 +1,16 @@
 //! Creating the wgpu device.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::GpuError;
 use super::decoder::PLANE_FORMAT;
 use super::pipelines::{
-    EncoderPipelines, Pipelines, RgbStages, Stage, conceal_stage, with_error_scope,
+    CoarseTextureStages, EncoderPipelines, PackedTextureStages, Pipelines, RgbStages, Stage,
+    conceal_quads_tex_stage, conceal_stage, idwt_packed_texture_stages, idwt_texture_coarse_stages,
+    with_error_scope,
 };
+use super::resources::CachedUmaAllocator;
 
 /// Environment variable that restricts the backends considered, for example
 /// `vulkan`, `metal`, `dx12` or a comma separated list. Unset or `auto` means
@@ -41,13 +44,18 @@ pub struct GpuOptions {
     #[doc(hidden)]
     pub plane_stores: bool,
     /// Let the decoders write a frame, and the encoders a picture's planes,
-    /// where their shaders read them, on GPUs that share their memory with
-    /// the CPU: on Metal on Apple silicon, through mappable storage buffers
-    /// (decisions D53, D54). Without it, and elsewhere, they go into an
-    /// upload buffer that the GPU copies from (decisions D30, D34). Ignored
-    /// with `strict_webgpu`.
+    /// where their shaders read them, on unified-memory GPUs: integrated GPUs
+    /// on Metal (Apple silicon) and Vulkan (APUs and SoCs such as Tegra X1)
+    /// through mappable primary buffers (decisions D53, D54). Discrete GPUs
+    /// and other backends keep an upload buffer that the GPU copies from
+    /// (decisions D30, D34). Ignored with `strict_webgpu`.
     #[doc(hidden)]
     pub shared_uploads: bool,
+    /// Let the inverse transform store intermediate wavelet levels in 16-bit
+    /// floating-point (`f16`) where the adapter supports
+    /// [`wgpu::Features::SHADER_F16`]. Ignored with `strict_webgpu`.
+    #[doc(hidden)]
+    pub shader_f16: bool,
 }
 
 impl GpuOptions {
@@ -61,6 +69,7 @@ impl GpuOptions {
             timestamps: false,
             plane_stores: true,
             shared_uploads: true,
+            shader_f16: false,
         }
     }
 
@@ -75,6 +84,10 @@ impl GpuOptions {
                     "{BACKEND_ENV}={value} names no backend: use vulkan, metal, dx12, a comma separated list of them, or auto"
                 )
             })?;
+        }
+        if let Some(value) = std::env::var_os("EMBERWAVE_SHADER_F16") {
+            let value = value.to_string_lossy();
+            options.shader_f16 = value != "0" && !value.eq_ignore_ascii_case("false");
         }
         Ok(options)
     }
@@ -150,6 +163,15 @@ pub struct GpuContext {
     /// Whether the decoders write frames, and the encoders planes, where
     /// their shaders read them (decisions D53, D54).
     shared_uploads: bool,
+    /// Whether the device enables `SHADER_F16` for `f16` intermediate iDWT
+    /// storage.
+    shader_f16: bool,
+    /// Whether the device exposes [`wgpu::Features::SHADER_F16`] for native
+    /// `vec2<f16>` workgroup storage in the texture inverse.
+    native_f16: bool,
+    /// Whether the fast inverse may shuffle inside groups of four lanes.
+    /// True when the reported subgroup sizes are multiples of 4.
+    subgroup_quads: bool,
     /// Built on first use, shared by every clone of the context: the
     /// decoder's and the encoder's, so that neither compiles the other's.
     pipelines: Arc<Mutex<Option<Arc<Pipelines>>>>,
@@ -160,14 +182,23 @@ pub struct GpuContext {
     /// The decoders' pipeline for the concealment of frames drawn in part,
     /// built when one first conceals one (decision D66).
     conceal_pipeline: ConcealPipeline,
+    /// The decoders' texture-schedule inverse pipelines, built on first use.
+    texture_idwt_pipelines: TextureIdwtPipelines,
     /// Why the device was lost, once it has been; shared with the decoders
     /// and the encoders.
     lost: Arc<Mutex<Option<String>>>,
+    uncaptured: Arc<UncapturedError>,
     /// On a queue of the caller's, the turns that its decoders and encoders
     /// take at making and submitting command buffers (decision D60). `None`
     /// on a queue of wgpu's, with room for 4096, where turns would only cost
     /// the threads that share a context their overlap.
     pub(crate) turns: Option<Arc<QueueTurns>>,
+    /// Optional persistently-mapped cached-UMA buffer allocator for shared
+    /// upload ring slots (for example Vulkan `HOST_CACHED` UMA memory).
+    cached_uma: Option<Arc<dyn CachedUmaAllocator>>,
+    /// Whether `FrameAssembler` writes payload words directly into a ready
+    /// cached-UMA slot before GPU submission.
+    direct_uma_assembly: bool,
 }
 
 impl GpuContext {
@@ -219,7 +250,9 @@ impl GpuContext {
         let (device, queue) = adapter
             .request_device(&Self::device_descriptor(&adapter, options))
             .await?;
-        Ok(Self::from_device(adapter, device, queue))
+        let mut context = Self::from_device(adapter, device, queue);
+        context.shader_f16 = options.shader_f16 && context.native_f16;
+        Ok(context)
     }
 
     /// What a context asks of `adapter` for `options`: the features and the
@@ -237,6 +270,15 @@ impl GpuContext {
         let plane_stores = options.plane_stores && !options.strict_webgpu && stores_planes(adapter);
         let shared_uploads =
             options.shared_uploads && !options.strict_webgpu && shares_memory(adapter);
+        let native_f16 =
+            !options.strict_webgpu && adapter.features().contains(wgpu::Features::SHADER_F16);
+        let subgroup_info = adapter.get_info();
+        let subgroup_quads = !options.strict_webgpu
+            && adapter.features().contains(wgpu::Features::SUBGROUP)
+            && subgroup_quads_of(
+                subgroup_info.subgroup_min_size,
+                subgroup_info.subgroup_max_size,
+            );
         let mut required_features = wgpu::Features::empty();
         required_features.set(wgpu::Features::TIMESTAMP_QUERY, timestamps);
         required_features.set(
@@ -244,6 +286,8 @@ impl GpuContext {
             plane_stores,
         );
         required_features.set(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS, shared_uploads);
+        required_features.set(wgpu::Features::SHADER_F16, native_f16);
+        required_features.set(wgpu::Features::SUBGROUP, subgroup_quads);
         wgpu::DeviceDescriptor {
             label: Some("emberwave"),
             required_features,
@@ -282,6 +326,34 @@ impl GpuContext {
         self.turns.as_ref()
     }
 
+    /// Attaches an optional cached-UMA buffer allocator for shared upload
+    /// ring slots.
+    #[doc(hidden)]
+    pub fn with_cached_uma(mut self, allocator: Arc<dyn CachedUmaAllocator>) -> Self {
+        self.cached_uma = Some(allocator);
+        self
+    }
+
+    /// The cached-UMA allocator attached to this context, if any.
+    #[doc(hidden)]
+    pub fn cached_uma(&self) -> Option<&Arc<dyn CachedUmaAllocator>> {
+        self.cached_uma.as_ref()
+    }
+
+    /// Controls whether decoders assemble payloads directly into a ready
+    /// cached-UMA slot when `cached_uma` is attached.
+    #[doc(hidden)]
+    pub fn with_direct_uma_assembly(mut self, enabled: bool) -> Self {
+        self.direct_uma_assembly = enabled;
+        self
+    }
+
+    /// Whether direct cached-UMA payload assembly is enabled on this context.
+    #[doc(hidden)]
+    pub fn direct_uma_assembly(&self) -> bool {
+        self.direct_uma_assembly && self.cached_uma.is_some()
+    }
+
     /// Creates a context on a device of `adapter` made with
     /// [`device_descriptor`](Self::device_descriptor), and its queue. The
     /// context takes over the device's lost callback. Without the limits of
@@ -296,6 +368,14 @@ impl GpuContext {
             .features()
             .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
             && shares_memory(&adapter);
+        let native_f16 = device.features().contains(wgpu::Features::SHADER_F16);
+        let shader_f16 = false;
+        let subgroup_info = adapter.get_info();
+        let subgroup_quads = device.features().contains(wgpu::Features::SUBGROUP)
+            && subgroup_quads_of(
+                subgroup_info.subgroup_min_size,
+                subgroup_info.subgroup_max_size,
+            );
 
         // A lost device stays lost. Errors of a lost device do not reach the
         // error scopes, so the decoders check this record before and after
@@ -308,6 +388,15 @@ impl GpuContext {
             }
         });
 
+        let uncaptured: Arc<UncapturedError> = Arc::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let record_err = Arc::clone(&uncaptured);
+            device.on_uncaptured_error(Arc::new(move |error| {
+                record_err.record(|| error.to_string());
+            }));
+        }
+
         Self {
             adapter,
             device,
@@ -316,12 +405,19 @@ impl GpuContext {
             timestamps,
             plane_stores,
             shared_uploads,
+            shader_f16,
+            native_f16,
+            subgroup_quads,
             pipelines: Arc::default(),
             encoder_pipelines: Arc::default(),
             rgb_pipelines: RgbPipelines::default(),
             conceal_pipeline: ConcealPipeline::default(),
+            texture_idwt_pipelines: TextureIdwtPipelines::default(),
             lost,
+            uncaptured,
             turns: None,
+            cached_uma: None,
+            direct_uma_assembly: true,
         }
     }
 
@@ -367,6 +463,10 @@ impl GpuContext {
         Arc::clone(&self.lost)
     }
 
+    pub(crate) fn uncaptured_error(&self) -> Arc<UncapturedError> {
+        Arc::clone(&self.uncaptured)
+    }
+
     /// Name, backend and driver of the adapter in use.
     pub fn adapter_info(&self) -> wgpu::AdapterInfo {
         self.adapter.get_info()
@@ -399,18 +499,43 @@ impl GpuContext {
     }
 
     /// Whether the decoders write a frame's data, and the encoders a
-    /// picture's planes, where their shaders read them, without an upload
-    /// buffer and the copies from it: on Metal on Apple silicon, unless
-    /// `GpuOptions::shared_uploads` was off (decisions D53, D54).
+    /// picture's planes, where their shaders read them, without copying from
+    /// a staging buffer: on unified-memory integrated GPUs (Metal on Apple
+    /// silicon and Vulkan integrated GPUs), unless `GpuOptions::shared_uploads`
+    /// was off (decisions D53, D54).
     pub fn shares_uploads(&self) -> bool {
         self.shared_uploads
+    }
+
+    /// Whether decoders on this context can write decoded planes into textures
+    /// of `format`.
+    pub fn supports_plane_format(&self, format: wgpu::TextureFormat) -> bool {
+        format == PLANE_FORMAT
+    }
+
+    /// Whether the device supports `SHADER_F16` for `f16` intermediate iDWT
+    /// storage.
+    pub(crate) fn supports_f16(&self) -> bool {
+        self.shader_f16
+    }
+
+    /// Whether the device exposes `SHADER_F16` for native `vec2<f16>`
+    /// workgroup storage in the texture inverse.
+    pub(crate) fn supports_native_f16(&self) -> bool {
+        self.native_f16
+    }
+
+    /// The fast inverse may use subgroup shuffles. Each group of four lanes
+    /// stays inside one subgroup, including wave 32 and wave 64.
+    pub(crate) fn subgroup_quads(&self) -> bool {
+        self.subgroup_quads
     }
 
     /// The decoder's compute pipelines, compiled the first time they are
     /// asked for.
     pub(crate) fn pipelines(&self) -> Result<Arc<Pipelines>, GpuError> {
         cached(&self.pipelines, || {
-            Pipelines::new(&self.device, self.plane_stores)
+            Pipelines::new(&self.device, self.plane_stores, self.shader_f16)
         })
     }
 
@@ -433,18 +558,68 @@ impl GpuContext {
     pub(crate) fn conceal_pipeline(&self) -> ConcealPipeline {
         self.conceal_pipeline.clone()
     }
+
+    /// Where the decoders find the texture-schedule inverse pipelines.
+    pub(crate) fn texture_idwt_pipelines(&self) -> TextureIdwtPipelines {
+        self.texture_idwt_pipelines.clone()
+    }
+}
+
+/// A context's texture-schedule inverse transform pipelines, shared by its
+/// decoders and built on first use.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TextureIdwtPipelines {
+    packed_texture: Arc<Mutex<Option<Arc<PackedTextureStages>>>>,
+    texture_coarse: Arc<Mutex<Option<Arc<CoarseTextureStages>>>>,
+}
+
+impl TextureIdwtPipelines {
+    /// The texture-schedule pipelines packing 8-bit samples into `packed`.
+    pub(crate) fn get_packed_texture(
+        &self,
+        device: &wgpu::Device,
+        shader_f16: bool,
+    ) -> Result<Arc<PackedTextureStages>, GpuError> {
+        cached(&self.packed_texture, || {
+            idwt_packed_texture_stages(device, shader_f16)
+        })
+    }
+
+    pub(crate) fn get_texture_coarse(
+        &self,
+        device: &wgpu::Device,
+    ) -> Result<Arc<CoarseTextureStages>, GpuError> {
+        cached(&self.texture_coarse, || idwt_texture_coarse_stages(device))
+    }
+}
+
+/// Groups of four lanes stay in one subgroup when the reported sizes are
+/// multiples of four. Wave 32 and wave 64 both qualify.
+pub(crate) fn subgroup_quads_of(min_size: u32, max_size: u32) -> bool {
+    min_size >= 4
+        && max_size >= min_size
+        && min_size.is_multiple_of(4)
+        && max_size.is_multiple_of(4)
 }
 
 /// A context's pipeline for the concealment of frames drawn in part,
 /// shared by its decoders and built when the first of them conceals one
 /// (decision D66).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ConcealPipeline(Arc<Mutex<Option<Arc<Stage>>>>);
+pub(crate) struct ConcealPipeline {
+    pyramid: Arc<Mutex<Option<Arc<Stage>>>>,
+    quads_tex: Arc<Mutex<Option<Arc<Stage>>>>,
+}
 
 impl ConcealPipeline {
     /// The pipeline, compiled on `device`, the context's, if it is not yet.
     pub(crate) fn get(&self, device: &wgpu::Device) -> Result<Arc<Stage>, GpuError> {
-        cached(&self.0, || conceal_stage(device))
+        cached(&self.pyramid, || conceal_stage(device))
+    }
+
+    /// The fast-path texture-atlas concealment pipeline, compiled lazily on first use.
+    pub(crate) fn get_quads_tex(&self, device: &wgpu::Device) -> Result<Arc<Stage>, GpuError> {
+        cached(&self.quads_tex, || conceal_quads_tex_stage(device))
     }
 }
 
@@ -482,16 +657,52 @@ fn stores_planes(adapter: &wgpu::Adapter) -> bool {
 }
 
 /// Whether the decoders can write a frame where their shaders read it on
-/// `adapter`, once its device has mappable storage buffers: on Metal with
-/// memory that the CPU and the GPU share, as Apple silicon has (decision D53).
-/// wgpu warns that such buffers cost a GPU of its own memory dearly.
+/// `adapter`, once its device has mappable storage buffers: on Metal or Vulkan
+/// with an integrated GPU that shares memory with the CPU (decision D53).
+/// Discrete GPUs keep staging copies so shaders never read across a bus.
 fn shares_memory(adapter: &wgpu::Adapter) -> bool {
     let info = adapter.get_info();
-    info.backend == wgpu::Backend::Metal
+    matches!(info.backend, wgpu::Backend::Metal | wgpu::Backend::Vulkan)
         && info.device_type == wgpu::DeviceType::IntegratedGpu
         && adapter
             .features()
             .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+}
+
+/// Records uncaptured device errors when hot paths omit per-frame error scopes.
+#[derive(Debug, Default)]
+pub(crate) struct UncapturedError {
+    has_error: AtomicBool,
+    message: Mutex<Option<String>>,
+}
+
+impl UncapturedError {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record(&self, message: impl FnOnce() -> String) {
+        if let Ok(mut slot) = self.message.lock() {
+            slot.get_or_insert_with(message);
+            self.has_error.store(true, Ordering::Release);
+        } else {
+            self.has_error.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn has_error(&self) -> bool {
+        self.has_error.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take(&self) -> Option<String> {
+        if !self.has_error.load(Ordering::Acquire) {
+            return None;
+        }
+        let Ok(mut slot) = self.message.lock() else {
+            self.has_error.store(false, Ordering::Release);
+            return Some("wgpu device error".to_owned());
+        };
+        let message = slot.take();
+        self.has_error.store(false, Ordering::Release);
+        message
+    }
 }
 
 /// After a call failed on `device`: polls it once, without waiting, while
@@ -653,11 +864,11 @@ pub(crate) fn submit(
     queue: &wgpu::Queue,
     turns: Option<&QueueTurns>,
     buffers: impl IntoIterator<Item = wgpu::CommandBuffer>,
-) {
+) -> wgpu::SubmissionIndex {
     match turns {
         Some(turns) => turns.caller_locked(|| queue.submit(buffers)),
         None => queue.submit(buffers),
-    };
+    }
 }
 
 /// What a caller's graphics API adds to the submission of a decode that
@@ -666,14 +877,33 @@ pub(crate) fn submit(
 /// the transitions of shared textures (decision D63). They run during the
 /// call's turn at the queue, if the context has turns (decision D60).
 pub trait SubmissionHooks {
+    /// Records what the call's commands begin with into a separate command
+    /// buffer submitted immediately before the main encoder (without putting
+    /// the main encoder into raw HAL mode). Nothing (`None`) by default.
+    fn begin_record(&mut self, device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
+        let _ = device;
+        None
+    }
     /// Records what the call's commands end with, in the same command
     /// buffer, such as transitions of textures the caller shares with
     /// another device. Nothing by default.
     fn record(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let _ = encoder;
     }
+    /// Records raw HAL commands into a separate command buffer submitted
+    /// immediately after the main encoder (without mixing raw HAL calls into
+    /// the main encoder). Nothing (`None`) by default.
+    fn end_record(&mut self, device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
+        let _ = device;
+        None
+    }
     /// Runs just before the call's submission.
     fn before_submit(&mut self, queue: &wgpu::Queue);
+    /// Runs immediately after `queue.submit()` returns its submission index,
+    /// while the turn lasts. Nothing by default.
+    fn on_submitted(&mut self, submission: wgpu::SubmissionIndex) {
+        let _ = submission;
+    }
     /// Runs after the submission, or after a failure before or in it
     /// (`submitted` false), also on a panic, while the turn lasts: to take
     /// back what `before_submit` added, if the submission did not take it.
@@ -756,6 +986,16 @@ mod tests {
         assert_eq!(parse_backends("opengl"), None);
         assert_eq!(parse_backends("gl"), None);
         assert_eq!(parse_backends("vulkan,nonsense"), None);
+    }
+
+    #[test]
+    fn subgroup_quads_accept_wave32_and_wave64() {
+        assert!(subgroup_quads_of(32, 32));
+        assert!(subgroup_quads_of(32, 64));
+        assert!(subgroup_quads_of(64, 64));
+        assert!(!subgroup_quads_of(32, 33));
+        assert!(!subgroup_quads_of(2, 2));
+        assert!(!subgroup_quads_of(64, 32));
     }
 
     #[test]

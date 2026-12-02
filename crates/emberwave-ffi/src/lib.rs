@@ -36,9 +36,12 @@
 //!   them (decision D69).
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use emberwave_core::bitstream::{
     ChromaSiting, ChromaSubsampling, ColorPrimaries, Component, Error as BitstreamError,
@@ -406,6 +409,17 @@ pub struct EmberwavePacket {
     pub size: usize,
 }
 
+/// One contiguous span of record-framed packet bytes passed to
+/// `emberwave_decoder_push_spans`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmberwaveSpan {
+    /// Bytes of the span; may be `NULL` only when `size` is 0.
+    pub data: *const u8,
+    /// Number of bytes in the span.
+    pub size: usize,
+}
+
 // The threads the header promises: a context is used by several threads at
 // once, and decoders, encoders and textures move between threads. A change
 // that broke this would fail to build, not mislead callers (decision D69).
@@ -417,6 +431,60 @@ const _: () = {
     movable::<EmberwaveEncoder>();
     movable::<EmberwaveTexture>();
 };
+
+const SUBMISSION_RING_CAPACITY: usize = 128;
+
+enum SubmissionLookup {
+    Done,
+    Unknown,
+    Tracked(wgpu::SubmissionIndex),
+}
+
+struct SubmissionRingInner {
+    next_id: u64,
+    entries: VecDeque<(u64, wgpu::SubmissionIndex)>,
+}
+
+struct SubmissionRing {
+    inner: Mutex<SubmissionRingInner>,
+}
+
+impl SubmissionRing {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(SubmissionRingInner {
+                next_id: 1,
+                entries: VecDeque::with_capacity(SUBMISSION_RING_CAPACITY),
+            }),
+        }
+    }
+
+    fn record(&self, submission: wgpu::SubmissionIndex) -> u64 {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.wrapping_add(1).max(1);
+        if inner.entries.len() >= SUBMISSION_RING_CAPACITY {
+            inner.entries.pop_front();
+        }
+        inner.entries.push_back((id, submission));
+        id
+    }
+
+    fn lookup(&self, id: u64) -> SubmissionLookup {
+        if id == 0 {
+            return SubmissionLookup::Done;
+        }
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, submission)) = inner.entries.iter().find(|(entry_id, _)| *entry_id == id) {
+            return SubmissionLookup::Tracked(submission.clone());
+        }
+        if id < inner.next_id && inner.entries.front().is_some_and(|(front, _)| id < *front) {
+            SubmissionLookup::Done
+        } else {
+            SubmissionLookup::Unknown
+        }
+    }
+}
 
 /// A GPU device, shared by the decoders and encoders created on it. Creating
 /// one compiles the shaders, so make one and keep it.
@@ -433,6 +501,7 @@ pub struct EmberwaveContext {
     /// decoders and encoders take turns at its queue, as the fences of the
     /// `_d3d12` calls need (decision D63).
     d3d12: bool,
+    submissions: Arc<SubmissionRing>,
 }
 
 impl EmberwaveContext {
@@ -448,6 +517,7 @@ impl EmberwaveContext {
             shared_queue,
             vulkan,
             d3d12,
+            submissions: Arc::new(SubmissionRing::new()),
         }))
     }
 }
@@ -475,6 +545,8 @@ pub struct EmberwaveDecoder {
     d3d12: bool,
     /// The turns at the queue of the decoder's context, if it has any.
     turns: Option<Arc<QueueTurns>>,
+    submissions: Arc<SubmissionRing>,
+    last_submission: AtomicU64,
 }
 
 /// A texture on a decoder's GPU device that the decodes into textures fill
@@ -556,9 +628,9 @@ pub struct EmberwaveTexture {
     /// not wait need (decision D43). Those emberwave makes are tracked, and
     /// a caller's texture from a heap usually is not.
     tracked: bool,
-    /// Whether the texture is on the caller's own Vulkan device
-    /// (`emberwave_context_create_vulkan`), whose image the caller may use.
-    /// Read only where there are such devices.
+    /// Cached `VkImage` handle for textures on the caller's Vulkan device
+    /// (`emberwave_context_create_vulkan`), or 0 otherwise, avoiding per-frame
+    /// HAL lock lookups.
     #[cfg_attr(
         not(any(
             target_os = "linux",
@@ -567,11 +639,16 @@ pub struct EmberwaveTexture {
         )),
         allow(dead_code)
     )]
-    vulkan: bool,
+    vulkan_image_handle: u64,
     /// Whether the texture is the caller's, shared with its Direct3D 12 or
     /// Direct3D 11 device: only the `_d3d12` calls take it, which leave it in
     /// `D3D12_RESOURCE_STATE_COMMON` (decision D63).
     d3d12: bool,
+    /// Duplicated NT handle for a shared Direct3D 12 resource, retained so
+    /// `CompareObjectHandles` detects duplicate shared resources after the
+    /// caller closes its input handles.
+    #[cfg(windows)]
+    d3d12_handle: Option<d3d12::SharedHandle>,
 }
 
 impl EmberwaveTexture {
@@ -588,14 +665,21 @@ impl EmberwaveTexture {
     /// `texture`, on the device of `wrapping` and for what it holds.
     fn wrap(wrapping: &Wrapping<'_>, texture: wgpu::Texture, tracked: bool) -> Self {
         let view = texture.create_view(&Default::default());
+        let vulkan_image_handle = if wrapping.vulkan {
+            vulkan_raw_image(&texture)
+        } else {
+            0
+        };
         Self {
             texture,
             view,
             context_id: wrapping.context_id,
             holds: wrapping.holds,
             tracked,
-            vulkan: wrapping.vulkan,
+            vulkan_image_handle,
             d3d12: false,
+            #[cfg(windows)]
+            d3d12_handle: None,
         }
     }
 }
@@ -837,7 +921,7 @@ versioned!(
     },
     EmberwaveVulkanDevice { first_ends_with: user: *mut c_void, ends_with: user: *mut c_void },
     EmberwaveVulkanImage { first_ends_with: user: *mut c_void, ends_with: user: *mut c_void },
-    EmberwaveVulkanSync { first_ends_with: signal_value: u64, ends_with: signal_value: u64 },
+    EmberwaveVulkanSync { first_ends_with: signal_value: u64, ends_with: end_query: u32 },
     EmberwaveD3D12Sync { first_ends_with: signal_value: u64, ends_with: signal_value: u64 },
     EmberwaveContextInfo { first_ends_with: kind: u32, ends_with: kind: u32 },
     EmberwaveReception {
@@ -1473,6 +1557,7 @@ pub unsafe extern "C" fn emberwave_context_create(
             None => GpuOptions::from_env().unwrap_or_default(),
         };
         let created = GpuContext::new(&gpu_options)?;
+        let created = attach_vulkan_cached_uma(created);
         // SAFETY: checked by the first output() above.
         unsafe { context.write(EmberwaveContext::boxed(created, false, false, false)) };
         Ok(())
@@ -1804,6 +1889,15 @@ pub struct EmberwaveVulkanSync {
     pub signal_semaphore: u64,
     /// For a timeline `signal_semaphore`, the value to signal it to.
     pub signal_value: u64,
+    /// Optional `VkQueryPool` (`VK_QUERY_TYPE_TIMESTAMP`) reset and written
+    /// inside Emberwave's command buffer (`start_query` at `TOP_OF_PIPE`
+    /// before passes, `end_query` at `BOTTOM_OF_PIPE` after passes), or 0 for
+    /// none.
+    pub query_pool: u64,
+    /// Query index written at `TOP_OF_PIPE` before the work begins.
+    pub start_query: u32,
+    /// Query index written at `BOTTOM_OF_PIPE` after the work ends.
+    pub end_query: u32,
 }
 
 /// `wait_semaphore` of an `EmberwaveVulkanSync` is a timeline semaphore, to
@@ -2114,7 +2208,8 @@ pub unsafe extern "C" fn emberwave_context_create_vulkan(
 /// on: a decode leaves it so, and the caller gives it back so before the next
 /// call that uses it. It belongs to the context's queue family, and its
 /// usage is `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_TRANSFER_SRC_BIT`
-/// and what the decodes need.
+/// and what the decodes need (`VK_IMAGE_USAGE_TRANSFER_DST_BIT` when copies
+/// fill it, `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT` when draws fill it).
 ///
 /// # Safety
 ///
@@ -2171,9 +2266,9 @@ pub unsafe extern "C" fn emberwave_texture_from_vulkan(
 /// Wraps the caller's own Vulkan image for the Y, Cb or Cr plane of the
 /// pictures of `decoder`, as `emberwave_texture_create_plane` makes one:
 /// `plane` is `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or
-/// `EMBERWAVE_PLANE_CR`. As for `emberwave_texture_from_vulkan`, but the
-/// image is `VK_FORMAT_R8_UNORM` of the plane's size, and a decode copies
-/// the plane into it, which needs `VK_IMAGE_USAGE_TRANSFER_DST_BIT`.
+/// `EMBERWAVE_PLANE_CR`. As for `emberwave_texture_from_vulkan`, of the
+/// plane's size, in `VK_FORMAT_R8_UNORM` and with
+/// `VK_IMAGE_USAGE_TRANSFER_DST_BIT`, which copies the plane into it.
 ///
 /// # Safety
 ///
@@ -2322,17 +2417,91 @@ pub unsafe extern "C" fn emberwave_decoder_submit_texture_vulkan(
             let params = unsafe { conversion(decoder, color) }?;
             // SAFETY: as the caller promises.
             let sync = unsafe { vulkan_sync(sync) }?;
-            let mut semaphores = vulkan_semaphores(sync);
+            let mut semaphores = CaptureHooks {
+                inner: vulkan_semaphores(sync, decoder.decoder.device()),
+                submission: None,
+            };
             decoder.decoder.submit_assembled_to_texture_with(
                 &params,
                 &texture.view,
                 &mut semaphores,
             )?;
+            let id = semaphores
+                .submission
+                .map_or(0, |sub| decoder.submissions.record(sub));
+            decoder.last_submission.store(id, Ordering::Release);
             Ok(())
         },
         // SAFETY: as the caller promises; the body's borrow has ended.
         || unsafe { lost(decoder) },
     )
+}
+
+/// Returns the non-zero submission token recorded by the most recent Vulkan
+/// submit call on `decoder`, or 0 if none has succeeded or `decoder` is `NULL`.
+///
+/// # Safety
+///
+/// `decoder` is `NULL` or a live decoder.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emberwave_decoder_last_submission(
+    decoder: *const EmberwaveDecoder,
+) -> u64 {
+    // SAFETY: as the caller promises.
+    match unsafe { decoder.as_ref() } {
+        Some(decoder) => decoder.last_submission.load(Ordering::Acquire),
+        None => 0,
+    }
+}
+
+/// Waits up to `timeout_ns` nanoseconds for a previously submitted Vulkan
+/// work token (from `emberwave_decoder_last_submission`) on `context` to
+/// finish on the GPU. Sets `*done` to 1 when completed, or 0 on timeout.
+/// Passing `UINT64_MAX` for `timeout_ns` waits until completion.
+///
+/// # Safety
+///
+/// `context` is a live context, and `done` is a valid pointer to `uint32_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emberwave_context_wait_submission(
+    context: *const EmberwaveContext,
+    submission: u64,
+    timeout_ns: u64,
+    done: *mut u32,
+) -> EmberwaveStatus {
+    run(|| {
+        // SAFETY: as the caller promises.
+        unsafe { output(done, "done", 0) }?;
+        // SAFETY: as the caller promises.
+        let Some(context) = (unsafe { context.as_ref() }) else {
+            return Err(Failure::argument("context is NULL"));
+        };
+        let target = match context.submissions.lookup(submission) {
+            SubmissionLookup::Done => {
+                // SAFETY: checked by output() above.
+                unsafe { done.write(1) };
+                return Ok(());
+            }
+            SubmissionLookup::Unknown => {
+                return Err(Failure::argument("unknown submission token"));
+            }
+            SubmissionLookup::Tracked(idx) => idx,
+        };
+        let timeout = (timeout_ns != u64::MAX).then(|| Duration::from_nanos(timeout_ns));
+        let finished = match context.context.device().poll(wgpu::PollType::Wait {
+            submission_index: Some(target),
+            timeout,
+        }) {
+            Ok(wgpu::PollStatus::WaitSucceeded | wgpu::PollStatus::QueueEmpty) => true,
+            Ok(wgpu::PollStatus::Poll) | Err(wgpu::PollError::Timeout) => false,
+            Err(error) => {
+                return Err(Failure(EmberwaveStatus::DeviceLost, error.to_string()));
+            }
+        };
+        // SAFETY: checked by output() above.
+        unsafe { done.write(u32::from(finished)) };
+        Ok(())
+    })
 }
 
 /// Decodes the frame received so far into the plane textures `y`, `cb` and
@@ -2370,11 +2539,18 @@ pub unsafe extern "C" fn emberwave_decoder_submit_plane_textures_vulkan(
             distinct_images(&textures)?;
             // SAFETY: as the caller promises.
             let sync = unsafe { vulkan_sync(sync) }?;
-            let mut semaphores = vulkan_semaphores(sync);
+            let mut semaphores = CaptureHooks {
+                inner: vulkan_semaphores(sync, decoder.decoder.device()),
+                submission: None,
+            };
             let targets = textures.map(|texture| &texture.view);
             decoder
                 .decoder
                 .submit_assembled_to_plane_textures_with(targets, &mut semaphores)?;
+            let id = semaphores
+                .submission
+                .map_or(0, |sub| decoder.submissions.record(sub));
+            decoder.last_submission.store(id, Ordering::Release);
             Ok(())
         },
         // SAFETY: as the caller promises; the body's borrow has ended.
@@ -2434,7 +2610,7 @@ pub unsafe extern "C" fn emberwave_encoder_encode_textures_vulkan(
             let picture = unsafe { source_picture(y, cb, cr, encoder.encoder.context_id()) }?;
             // SAFETY: as the caller promises.
             let sync = unsafe { vulkan_sync(sync) }?;
-            let mut semaphores = vulkan_semaphores(sync);
+            let mut semaphores = vulkan_semaphores(sync, encoder.encoder.device());
             let encoded = encoder
                 .encoder
                 .encode_textures_with(picture, budget, &mut semaphores);
@@ -2593,10 +2769,15 @@ pub unsafe extern "C" fn emberwave_texture_from_d3d12(
 /// Wraps a texture of the caller's Direct3D 12 or Direct3D 11 device for the
 /// Y, Cb or Cr plane of the pictures of `decoder`, as
 /// `emberwave_texture_from_d3d12` does for the picture: `plane` is
-/// `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or `EMBERWAVE_PLANE_CR`, and the
-/// texture is `DXGI_FORMAT_R8_UNORM` of the plane's size, which a decode
-/// copies the plane into. Only `emberwave_decoder_submit_plane_textures_d3d12`
-/// takes it.
+/// `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or `EMBERWAVE_PLANE_CR`. As
+/// `emberwave_texture_create_plane` makes one, the texture is of the
+/// plane's size and `DXGI_FORMAT_R8_UNORM`. Only
+/// `emberwave_decoder_submit_plane_textures_d3d12` takes it. Pass handles to
+/// three distinct underlying Direct3D resources: reusing a handle or passing a
+/// `DuplicateHandle` copy for two planes is rejected with
+/// `EMBERWAVE_STATUS_INVALID_ARGUMENT`, whereas separate `CreateSharedHandle`
+/// calls on one resource or placed-memory aliases cannot be distinguished by the
+/// API and are the caller's responsibility to keep distinct.
 ///
 /// # Safety
 ///
@@ -2728,7 +2909,11 @@ pub unsafe extern "C" fn emberwave_decoder_submit_texture_d3d12(
 /// Decodes the frame received so far into the plane textures `y`, `cb` and
 /// `cr`, as `emberwave_decoder_decode_plane_textures` does, but returns once
 /// the work is submitted, with the fences of `sync`, as
-/// `emberwave_decoder_submit_texture_d3d12` does.
+/// `emberwave_decoder_submit_texture_d3d12` does. `y`, `cb` and `cr` must
+/// refer to three distinct underlying Direct3D resources: reused or duplicated
+/// shared NT handles are rejected with `EMBERWAVE_STATUS_INVALID_ARGUMENT`
+/// (separate `CreateSharedHandle` handles or placed-memory aliases cannot be
+/// distinguished by the API).
 ///
 /// # Safety
 ///
@@ -2839,6 +3024,10 @@ pub unsafe extern "C" fn emberwave_encoder_encode_textures_d3d12(
 /// Whether two textures are the same, or wrap the same texture of the
 /// caller's.
 fn same_texture(a: &EmberwaveTexture, b: &EmberwaveTexture) -> bool {
+    #[cfg(windows)]
+    if d3d12::same_resource(a, b) {
+        return true;
+    }
     a.texture == b.texture
 }
 
@@ -3036,7 +3225,7 @@ fn distinct_images(textures: &[&EmberwaveTexture; 3]) -> Result<(), Failure> {
     all(windows, target_pointer_width = "64")
 ))]
 fn vulkan_image(texture: &EmberwaveTexture) -> u64 {
-    vulkan::image(texture)
+    texture.vulkan_image_handle
 }
 
 #[cfg(not(any(
@@ -3045,6 +3234,24 @@ fn vulkan_image(texture: &EmberwaveTexture) -> u64 {
     all(windows, target_pointer_width = "64")
 )))]
 fn vulkan_image(_texture: &EmberwaveTexture) -> u64 {
+    0
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    all(windows, target_pointer_width = "64")
+))]
+fn vulkan_raw_image(texture: &wgpu::Texture) -> u64 {
+    vulkan::raw_image(texture)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    all(windows, target_pointer_width = "64")
+)))]
+fn vulkan_raw_image(_texture: &wgpu::Texture) -> u64 {
     0
 }
 
@@ -3073,13 +3280,47 @@ unsafe fn vulkan_import(
     Err(vulkan_elsewhere())
 }
 
+struct CaptureHooks<H> {
+    inner: H,
+    submission: Option<wgpu::SubmissionIndex>,
+}
+
+impl<H: emberwave_core::gpu::SubmissionHooks> emberwave_core::gpu::SubmissionHooks
+    for CaptureHooks<H>
+{
+    fn begin_record(&mut self, device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
+        self.inner.begin_record(device)
+    }
+
+    fn record(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.inner.record(encoder);
+    }
+
+    fn end_record(&mut self, device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
+        self.inner.end_record(device)
+    }
+
+    fn before_submit(&mut self, queue: &wgpu::Queue) {
+        self.inner.before_submit(queue);
+    }
+
+    fn on_submitted(&mut self, submission: wgpu::SubmissionIndex) {
+        self.submission = Some(submission.clone());
+        self.inner.on_submitted(submission);
+    }
+
+    fn after_submit(&mut self, queue: &wgpu::Queue, submitted: bool) {
+        self.inner.after_submit(queue, submitted);
+    }
+}
+
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
     all(windows, target_pointer_width = "64")
 ))]
-fn vulkan_semaphores(sync: EmberwaveVulkanSync) -> vulkan::Semaphores {
-    vulkan::Semaphores::new(sync)
+fn vulkan_semaphores(sync: EmberwaveVulkanSync, device: &wgpu::Device) -> vulkan::Semaphores {
+    vulkan::Semaphores::new(sync, device)
 }
 
 /// Where there are no Vulkan contexts, nothing to add to a submission.
@@ -3088,7 +3329,10 @@ fn vulkan_semaphores(sync: EmberwaveVulkanSync) -> vulkan::Semaphores {
     target_os = "android",
     all(windows, target_pointer_width = "64")
 )))]
-fn vulkan_semaphores(_sync: EmberwaveVulkanSync) -> impl emberwave_core::gpu::SubmissionHooks {
+fn vulkan_semaphores(
+    _sync: EmberwaveVulkanSync,
+    _device: &wgpu::Device,
+) -> impl emberwave_core::gpu::SubmissionHooks + use<> {
     struct Nothing;
     impl emberwave_core::gpu::SubmissionHooks for Nothing {
         fn before_submit(&mut self, _queue: &wgpu::Queue) {}
@@ -3163,10 +3407,13 @@ fn vulkan_elsewhere() -> Failure {
 ))]
 mod vulkan {
     use std::ffi::{CStr, c_char, c_void};
+    use std::ptr::NonNull;
+    use std::sync::Arc;
 
     use ash::vk::{self, Handle};
     use emberwave_core::gpu::{
-        CallerQueueLock, GpuContext, GpuOptions, PLANE_FORMAT, QueueTurns, SubmissionHooks,
+        CachedUmaAllocator, CachedUmaBuffer, CallerQueueLock, GpuContext, GpuError, GpuOptions,
+        PLANE_FORMAT, QueueTurns, SubmissionHooks,
     };
     use wgpu::hal::api::Vulkan;
 
@@ -3345,6 +3592,38 @@ mod vulkan {
         Ok(unsafe { wgpu_instance.create_adapter_from_hal(exposed) })
     }
 
+    /// Verifies that a Vulkan integrated GPU exposes at least one host-visible,
+    /// host-coherent, device-local memory heap large enough for primary frame
+    /// buffers (>= 128 MiB) before enabling `MAPPABLE_PRIMARY_BUFFERS`.
+    fn vulkan_options(adapter: &wgpu::Adapter) -> GpuOptions {
+        let mut options = GpuOptions::default();
+        if adapter.get_info().device_type != wgpu::DeviceType::IntegratedGpu {
+            options.shared_uploads = false;
+            return options;
+        }
+        // SAFETY: only read.
+        let verified_uma = unsafe { adapter.as_hal::<Vulkan>() }.is_some_and(|hal| {
+            let instance = hal.shared_instance().raw_instance();
+            // SAFETY: `hal.raw_physical_device()` belongs to `instance`.
+            let mem_props = unsafe {
+                instance.get_physical_device_memory_properties(hal.raw_physical_device())
+            };
+            let wanted = vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT;
+            const MIN_UMA_HEAP_BYTES: u64 = 128 * 1024 * 1024;
+            mem_props.memory_types_as_slice().iter().any(|mem_ty| {
+                mem_ty.property_flags.contains(wanted)
+                    && mem_props
+                        .memory_heaps_as_slice()
+                        .get(mem_ty.heap_index as usize)
+                        .is_some_and(|heap| heap.size >= MIN_UMA_HEAP_BYTES)
+            })
+        });
+        options.shared_uploads = verified_uma;
+        options
+    }
+
     /// See `emberwave_vulkan_requirements_create`.
     ///
     /// # Safety
@@ -3356,7 +3635,8 @@ mod vulkan {
     ) -> Result<EmberwaveVulkanRequirements, Failure> {
         // SAFETY: as the caller promises.
         let adapter = unsafe { adapter(instance, physical_device) }?;
-        let descriptor = GpuContext::device_descriptor(&adapter, &GpuOptions::default());
+        let options = vulkan_options(&adapter);
+        let descriptor = GpuContext::device_descriptor(&adapter, &options);
         // SAFETY: only read.
         let hal =
             unsafe { adapter.as_hal::<Vulkan>() }.ok_or_else(|| no_gpu("not a Vulkan adapter"))?;
@@ -3438,7 +3718,8 @@ mod vulkan {
         let instance = unsafe { read_given(device.instance, "device.instance") }?;
         // SAFETY: as the caller promises.
         let adapter = unsafe { adapter(&instance, device.physical_device) }?;
-        let descriptor = GpuContext::device_descriptor(&adapter, &GpuOptions::default());
+        let options = vulkan_options(&adapter);
+        let descriptor = GpuContext::device_descriptor(&adapter, &options);
         let (open, turns) = {
             // SAFETY: only read.
             let hal = unsafe { adapter.as_hal::<Vulkan>() }
@@ -3518,17 +3799,16 @@ mod vulkan {
         // features and limits.
         let (wgpu_device, wgpu_queue) =
             unsafe { adapter.create_device_from_hal(open, &descriptor) }.map_err(no_gpu)?;
-        Ok(GpuContext::from_device(adapter, wgpu_device, wgpu_queue).with_queue_turns(turns))
+        Ok(attach_cached_uma(
+            GpuContext::from_device(adapter, wgpu_device, wgpu_queue).with_queue_turns(turns),
+        ))
     }
 
     /// The `VkImage` of `texture`, or 0 if it is not on the caller's own
     /// Vulkan device.
-    pub(super) fn image(texture: &EmberwaveTexture) -> u64 {
-        if !texture.vulkan {
-            return 0;
-        }
+    pub(super) fn raw_image(texture: &wgpu::Texture) -> u64 {
         // SAFETY: only read.
-        unsafe { texture.texture.as_hal::<Vulkan>() }
+        unsafe { texture.as_hal::<Vulkan>() }
             // SAFETY: the image of a live texture.
             .map_or(0, |hal| unsafe { hal.raw_handle() }.as_raw())
     }
@@ -3596,21 +3876,23 @@ mod vulkan {
                 usage |= use_;
             }
         }
-        let copies = usage.contains(wgpu::TextureUsages::COPY_DST);
-        let fillable = match wrapping.holds {
-            Holds::Picture => {
-                (copies && (width * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
-                    || usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-            }
-            Holds::Plane(_) | Holds::Chroma => copies,
-        };
         // An encode only samples the image (decision D62).
-        if !wrapping.read && !fillable {
-            return Err(Failure::argument(
-                "neither a copy nor a draw can fill the image: a copy needs \
-                 VK_IMAGE_USAGE_TRANSFER_DST_BIT (and for the picture a width of a multiple \
-                 of 64 pixels), a draw of the picture VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT",
-            ));
+        if !wrapping.read {
+            let copies = usage.contains(wgpu::TextureUsages::COPY_DST);
+            let fillable = match wrapping.holds {
+                Holds::Picture => {
+                    (copies && (width * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+                        || usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                }
+                Holds::Plane(_) | Holds::Chroma => copies,
+            };
+            if !fillable {
+                return Err(Failure::argument(
+                    "neither a copy nor a draw can fill the image: a copy needs \
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT (and for the picture a width of a multiple \
+                     of 64 pixels), a draw of the picture VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT",
+                ));
+            }
         }
         let state = match vk::ImageLayout::from_raw(image.layout as i32) {
             // What an encode reads is in the image already: its layout is
@@ -3648,6 +3930,10 @@ mod vulkan {
                 (
                     wgpu::TextureUsages::RENDER_ATTACHMENT,
                     wgpu::TextureUses::COLOR_TARGET,
+                ),
+                (
+                    wgpu::TextureUsages::STORAGE_BINDING,
+                    wgpu::TextureUses::STORAGE_WRITE_ONLY,
                 ),
             ] {
                 if usage.contains(use_) {
@@ -3719,19 +4005,27 @@ mod vulkan {
     // SAFETY: as above.
     unsafe impl Sync for SendPointer {}
 
-    /// The semaphores of an `EmberwaveVulkanSync`, added to a decode's
-    /// submission, and taken back if it was not made.
+    /// The semaphores and optional timestamp queries of an `EmberwaveVulkanSync`,
+    /// added to a decode's submission, and taken back if it was not made.
     pub(super) struct Semaphores {
         wait: Option<(vk::Semaphore, Option<u64>)>,
         signal: Option<(vk::Semaphore, Option<u64>)>,
+        query_pool: vk::QueryPool,
+        start_query: u32,
+        end_query: u32,
     }
 
     impl Semaphores {
-        pub(super) fn new(sync: EmberwaveVulkanSync) -> Self {
+        pub(super) fn new(sync: EmberwaveVulkanSync, _device: &wgpu::Device) -> Self {
             let semaphore = |handle: u64, timeline: bool, value: u64| {
                 (handle != 0).then(|| (vk::Semaphore::from_raw(handle), timeline.then_some(value)))
             };
             let timeline = |flag| sync.flags & flag != 0;
+            let query_pool = if sync.query_pool != 0 {
+                vk::QueryPool::from_raw(sync.query_pool)
+            } else {
+                vk::QueryPool::null()
+            };
             Self {
                 wait: semaphore(
                     sync.wait_semaphore,
@@ -3743,12 +4037,88 @@ mod vulkan {
                     timeline(super::EMBERWAVE_SYNC_SIGNAL_TIMELINE),
                     sync.signal_value,
                 ),
+                query_pool,
+                start_query: sync.start_query,
+                end_query: sync.end_query,
             }
+        }
+
+        fn record_query_cmd(
+            &self,
+            device: &wgpu::Device,
+            label: &str,
+            f: impl FnOnce(&ash::Device, vk::CommandBuffer),
+        ) -> Option<wgpu::CommandBuffer> {
+            if self.query_pool == vk::QueryPool::null() {
+                return None;
+            }
+            // SAFETY: only reads the ash device handle owned by `device`.
+            let hal_device = unsafe { device.as_hal::<Vulkan>() }?;
+            let raw_device = hal_device.raw_device();
+            let mut encoder = device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+            // SAFETY: `encoder` is freshly opened for raw HAL recording only
+            // and we do not submit or destroy the underlying command buffer.
+            unsafe {
+                encoder.as_hal_mut::<Vulkan, _, _>(|hal_enc| {
+                    if let Some(enc) = hal_enc {
+                        let cb = enc.raw_handle();
+                        if cb != vk::CommandBuffer::null() {
+                            f(raw_device, cb);
+                        }
+                    }
+                });
+            }
+            Some(encoder.finish())
         }
     }
 
     impl SubmissionHooks for Semaphores {
+        fn begin_record(&mut self, device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
+            let pool = self.query_pool;
+            let start = self.start_query;
+            let end = self.end_query;
+            self.record_query_cmd(device, "vulkan query begin", |raw_device, cb| {
+                // SAFETY: caller ensures `pool`, `start`, and `end` are valid
+                // timestamp queries on `raw_device`; `cb` is recording.
+                unsafe {
+                    if end == start.wrapping_add(1) {
+                        raw_device.cmd_reset_query_pool(cb, pool, start, 2);
+                    } else {
+                        raw_device.cmd_reset_query_pool(cb, pool, start, 1);
+                        raw_device.cmd_reset_query_pool(cb, pool, end, 1);
+                    }
+                    raw_device.cmd_write_timestamp(
+                        cb,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        pool,
+                        start,
+                    );
+                }
+            })
+        }
+
+        fn end_record(&mut self, device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
+            let pool = self.query_pool;
+            let end = self.end_query;
+            self.record_query_cmd(device, "vulkan query end", |raw_device, cb| {
+                // SAFETY: caller ensures `pool` and `end` are valid timestamp
+                // queries reset earlier in the same submission; `cb` is recording.
+                unsafe {
+                    raw_device.cmd_write_timestamp(
+                        cb,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        pool,
+                        end,
+                    );
+                }
+            })
+        }
+
         fn before_submit(&mut self, queue: &wgpu::Queue) {
+            if self.wait.is_none() && self.signal.is_none() {
+                return;
+            }
             // SAFETY: only adds to the next submission, the decode's.
             if let Some(hal) = unsafe { queue.as_hal::<Vulkan>() } {
                 if let Some((semaphore, value)) = self.wait {
@@ -3761,6 +4131,9 @@ mod vulkan {
         }
 
         fn after_submit(&mut self, queue: &wgpu::Queue, _submitted: bool) {
+            if self.wait.is_none() && self.signal.is_none() {
+                return;
+            }
             // Whatever the call says: a submission that took them leaves
             // nothing to take back, and one that did not, as on a device lost
             // meanwhile, must not hand them to another.
@@ -3775,6 +4148,541 @@ mod vulkan {
             }
         }
     }
+
+    const MIN_UMA_HEAP_BYTES: u64 = 128 * 1024 * 1024;
+
+    fn align_up_u64(value: u64, align: u64) -> u64 {
+        let rem = value % align;
+        if rem == 0 {
+            value
+        } else {
+            value + (align - rem)
+        }
+    }
+
+    fn select_cached_uma_memory_type(
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        type_bits: u32,
+        require_device_local: bool,
+    ) -> Option<(u32, vk::MemoryPropertyFlags, u64, bool)> {
+        let types = mem_props.memory_types_as_slice();
+        let heaps = mem_props.memory_heaps_as_slice();
+        let mut base = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED;
+        if require_device_local {
+            base |= vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        }
+        let coherent = base | vk::MemoryPropertyFlags::HOST_COHERENT;
+
+        for (wanted, is_coherent) in [(coherent, true), (base, false)] {
+            for (index, mem_ty) in types.iter().enumerate() {
+                if (type_bits & (1u32 << index)) == 0 {
+                    continue;
+                }
+                if !mem_ty.property_flags.contains(wanted) {
+                    continue;
+                }
+                let Some(heap) = heaps.get(mem_ty.heap_index as usize) else {
+                    continue;
+                };
+                if heap.size >= MIN_UMA_HEAP_BYTES {
+                    return Some((index as u32, mem_ty.property_flags, heap.size, is_coherent));
+                }
+            }
+        }
+        None
+    }
+
+    fn probe_device(
+        context: &GpuContext,
+    ) -> Option<(
+        ash::Device,
+        vk::PhysicalDeviceMemoryProperties,
+        u64,
+        super::VulkanCachedUmaInfo,
+    )> {
+        let info = context.adapter_info();
+        if !context.shares_uploads()
+            || info.backend != wgpu::Backend::Vulkan
+            || info.device_type != wgpu::DeviceType::IntegratedGpu
+        {
+            return None;
+        }
+        // SAFETY: only reads the device, physical device, and instance properties.
+        let hal = unsafe { context.device().as_hal::<Vulkan>() }?;
+        let raw_device = hal.raw_device().clone();
+        let physical = hal.raw_physical_device();
+        let instance = hal.shared_instance().raw_instance();
+        // SAFETY: `physical` belongs to `instance`.
+        let phys_props = unsafe { instance.get_physical_device_properties(physical) };
+        // SAFETY: `physical` belongs to `instance`.
+        let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
+        drop(hal);
+
+        let non_coherent_atom_size = phys_props.limits.non_coherent_atom_size.max(1);
+        let (memory_type_index, property_flags, heap_size, is_coherent) =
+            select_cached_uma_memory_type(&mem_props, u32::MAX, true)?;
+        Some((
+            raw_device,
+            mem_props,
+            non_coherent_atom_size,
+            super::VulkanCachedUmaInfo {
+                memory_type_index,
+                property_flags: property_flags.as_raw(),
+                heap_size,
+                is_coherent,
+                non_coherent_atom_size,
+            },
+        ))
+    }
+
+    pub(super) fn probe_info(context: &GpuContext) -> Option<super::VulkanCachedUmaInfo> {
+        probe_device(context).map(|(_, _, _, info)| info)
+    }
+
+    pub(super) fn attach_cached_uma(context: GpuContext) -> GpuContext {
+        let Some((raw_device, mem_props, non_coherent_atom_size, info)) = probe_device(&context)
+        else {
+            return context;
+        };
+        let allocator = Arc::new(VulkanCachedUmaAllocator {
+            raw_device,
+            wgpu_device: context.device().clone(),
+            mem_props,
+            non_coherent_atom_size,
+            info,
+            require_device_local: true,
+            force_non_coherent: false,
+        });
+        context.with_cached_uma(allocator)
+    }
+
+    struct BufferGuard<'a> {
+        device: &'a ash::Device,
+        buffer: Option<vk::Buffer>,
+    }
+
+    impl Drop for BufferGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(buffer) = self.buffer.take() {
+                // SAFETY: `buffer` was created on `self.device` and ownership was not transferred.
+                unsafe { self.device.destroy_buffer(buffer, None) };
+            }
+        }
+    }
+
+    struct MemoryGuard<'a> {
+        device: &'a ash::Device,
+        memory: Option<vk::DeviceMemory>,
+    }
+
+    impl Drop for MemoryGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(memory) = self.memory.take() {
+                // SAFETY: `memory` was allocated on `self.device` and ownership was not transferred.
+                unsafe { self.device.free_memory(memory, None) };
+            }
+        }
+    }
+
+    struct VkCachedAllocation {
+        raw_device: ash::Device,
+        vk_buffer: vk::Buffer,
+        vk_memory: vk::DeviceMemory,
+        mapped_ptr: NonNull<u8>,
+        alloc_size: u64,
+        is_coherent: bool,
+        non_coherent_atom_size: u64,
+    }
+
+    // SAFETY: `VkCachedAllocation` owns a Vulkan buffer, device memory, and persistent
+    // mapping. Vulkan destroy/unmap/free calls have no thread affinity, and
+    // `mapped_ptr` is only exposed mutably through `&mut VulkanCachedUmaBuffer`.
+    unsafe impl Send for VkCachedAllocation {}
+    // SAFETY: `VkCachedAllocation` allows no shared interior mutation; `mapped_ptr`
+    // requires `&mut VulkanCachedUmaBuffer`, and `vkFlushMappedMemoryRanges` is
+    // synchronized against `vkUnmapMemory`/`vkFreeMemory` which only run in `Drop`.
+    unsafe impl Sync for VkCachedAllocation {}
+
+    impl Drop for VkCachedAllocation {
+        fn drop(&mut self) {
+            // SAFETY: `self` owns `vk_buffer`, `vk_memory`, and the persistent
+            // mapping until this final Arc drops. `VulkanCachedUmaBuffer` drops
+            // `alloc` before `wgpu::Buffer`, and `wgpu_hal`'s drop callback runs
+            // before `wgpu_core::Device` destroys `vk::Device`.
+            unsafe {
+                self.raw_device.unmap_memory(self.vk_memory);
+                self.raw_device.destroy_buffer(self.vk_buffer, None);
+                self.raw_device.free_memory(self.vk_memory, None);
+            }
+        }
+    }
+
+    struct VulkanCachedUmaBuffer {
+        // Field order matters: `alloc` drops before `buffer` so `wgpu::Buffer`
+        // keeps `wgpu_core::Device` (`vk::Device`) alive if `buffer.destroy()`
+        // already ran `wgpu_hal`'s drop callback.
+        alloc: Arc<VkCachedAllocation>,
+        buffer: wgpu::Buffer,
+        size: u64,
+    }
+
+    impl std::fmt::Debug for VulkanCachedUmaBuffer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("VulkanCachedUmaBuffer")
+                .field("size", &self.size)
+                .field("alloc_size", &self.alloc.alloc_size)
+                .field("is_coherent", &self.alloc.is_coherent)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl CachedUmaBuffer for VulkanCachedUmaBuffer {
+        fn buffer(&self) -> &wgpu::Buffer {
+            &self.buffer
+        }
+
+        fn as_bytes(&self) -> &[u8] {
+            let len = usize::try_from(self.size).expect("cached UMA buffer size fits usize");
+            // SAFETY: `mapped_ptr` points to a persistently mapped region of
+            // `alloc_size >= size` bytes for the lifetime of `self.alloc`, and
+            // `&self` prevents concurrent mutable borrows via `as_mut_bytes`.
+            unsafe { std::slice::from_raw_parts(self.alloc.mapped_ptr.as_ptr(), len) }
+        }
+
+        fn as_mut_bytes(&mut self) -> &mut [u8] {
+            let len = usize::try_from(self.size).expect("cached UMA buffer size fits usize");
+            // SAFETY: `mapped_ptr` points to a persistently mapped region of
+            // `alloc_size >= size` bytes for the lifetime of `self.alloc`, and
+            // `&mut self` guarantees exclusive CPU access while borrowed.
+            unsafe { std::slice::from_raw_parts_mut(self.alloc.mapped_ptr.as_ptr(), len) }
+        }
+
+        fn flush_ranges(&self, ranges: &[(u64, u64)]) -> Result<(), GpuError> {
+            if self.alloc.is_coherent || ranges.is_empty() {
+                return Ok(());
+            }
+            let atom = self.alloc.non_coherent_atom_size;
+            let alloc_size = self.alloc.alloc_size;
+            let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+            for &(offset, len) in ranges {
+                if len == 0 {
+                    continue;
+                }
+                let end = offset.saturating_add(len).min(alloc_size);
+                if offset >= end {
+                    continue;
+                }
+                let aligned_start = (offset / atom) * atom;
+                let aligned_end = align_up_u64(end, atom).min(alloc_size);
+                if aligned_start < aligned_end {
+                    intervals.push((aligned_start, aligned_end));
+                }
+            }
+            if intervals.is_empty() {
+                return Ok(());
+            }
+            intervals.sort_unstable_by_key(|&(start, _)| start);
+            let mut merged_len = 0usize;
+            for i in 0..intervals.len() {
+                let (start, end) = intervals[i];
+                if merged_len > 0 && start <= intervals[merged_len - 1].1 {
+                    intervals[merged_len - 1].1 = intervals[merged_len - 1].1.max(end);
+                } else {
+                    intervals[merged_len] = (start, end);
+                    merged_len += 1;
+                }
+            }
+            let vk_ranges: Vec<vk::MappedMemoryRange<'_>> = intervals[..merged_len]
+                .iter()
+                .map(|&(start, end)| {
+                    vk::MappedMemoryRange::default()
+                        .memory(self.alloc.vk_memory)
+                        .offset(start)
+                        .size(end - start)
+                })
+                .collect();
+            // SAFETY: Each range's offset and size are aligned to
+            // `non_coherent_atom_size` within `alloc_size` of `vk_memory`, which
+            // remains persistently mapped for the lifetime of `self.alloc`.
+            unsafe { self.alloc.raw_device.flush_mapped_memory_ranges(&vk_ranges) }.map_err(
+                |error| GpuError::Device(format!("vkFlushMappedMemoryRanges failed: {error}")),
+            )
+        }
+    }
+
+    pub(super) struct VulkanCachedUmaAllocator {
+        raw_device: ash::Device,
+        wgpu_device: wgpu::Device,
+        mem_props: vk::PhysicalDeviceMemoryProperties,
+        non_coherent_atom_size: u64,
+        info: super::VulkanCachedUmaInfo,
+        require_device_local: bool,
+        force_non_coherent: bool,
+    }
+
+    #[cfg(test)]
+    impl VulkanCachedUmaAllocator {
+        pub(super) fn new_for_test(context: &GpuContext, force_non_coherent: bool) -> Option<Self> {
+            if context.adapter_info().backend != wgpu::Backend::Vulkan {
+                return None;
+            }
+            // SAFETY: only reads device, physical device, and instance properties.
+            let hal = unsafe { context.device().as_hal::<Vulkan>() }?;
+            let raw_device = hal.raw_device().clone();
+            let physical = hal.raw_physical_device();
+            let instance = hal.shared_instance().raw_instance();
+            // SAFETY: `physical` belongs to `instance`.
+            let phys_props = unsafe { instance.get_physical_device_properties(physical) };
+            // SAFETY: `physical` belongs to `instance`.
+            let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
+            drop(hal);
+
+            let non_coherent_atom_size = phys_props.limits.non_coherent_atom_size.max(1);
+            let (memory_type_index, property_flags, heap_size, selected_coherent) =
+                select_cached_uma_memory_type(&mem_props, u32::MAX, false)?;
+            Some(Self {
+                raw_device,
+                wgpu_device: context.device().clone(),
+                mem_props,
+                non_coherent_atom_size,
+                info: super::VulkanCachedUmaInfo {
+                    memory_type_index,
+                    property_flags: property_flags.as_raw(),
+                    heap_size,
+                    is_coherent: selected_coherent && !force_non_coherent,
+                    non_coherent_atom_size,
+                },
+                require_device_local: false,
+                force_non_coherent,
+            })
+        }
+    }
+
+    impl std::fmt::Debug for VulkanCachedUmaAllocator {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("VulkanCachedUmaAllocator")
+                .field("info", &self.info)
+                .finish_non_exhaustive()
+        }
+    }
+
+    fn vk_buffer_usage(usage: wgpu::BufferUsages) -> vk::BufferUsageFlags {
+        let mut flags = vk::BufferUsageFlags::empty();
+        if usage.contains(wgpu::BufferUsages::STORAGE) {
+            flags |= vk::BufferUsageFlags::STORAGE_BUFFER;
+        }
+        if usage.contains(wgpu::BufferUsages::COPY_DST) {
+            flags |= vk::BufferUsageFlags::TRANSFER_DST;
+        }
+        if usage.contains(wgpu::BufferUsages::COPY_SRC) {
+            flags |= vk::BufferUsageFlags::TRANSFER_SRC;
+        }
+        if usage.contains(wgpu::BufferUsages::UNIFORM) {
+            flags |= vk::BufferUsageFlags::UNIFORM_BUFFER;
+        }
+        if usage.contains(wgpu::BufferUsages::INDEX) {
+            flags |= vk::BufferUsageFlags::INDEX_BUFFER;
+        }
+        if usage.contains(wgpu::BufferUsages::VERTEX) {
+            flags |= vk::BufferUsageFlags::VERTEX_BUFFER;
+        }
+        if usage.contains(wgpu::BufferUsages::INDIRECT) {
+            flags |= vk::BufferUsageFlags::INDIRECT_BUFFER;
+        }
+        flags
+    }
+
+    impl CachedUmaAllocator for VulkanCachedUmaAllocator {
+        fn allocate(
+            &self,
+            label: &str,
+            size: u64,
+            usage: wgpu::BufferUsages,
+        ) -> Result<Box<dyn CachedUmaBuffer>, GpuError> {
+            if size == 0 {
+                return Err(GpuError::Device(
+                    "cannot allocate zero-sized cached UMA buffer".to_owned(),
+                ));
+            }
+            if usage.contains(wgpu::BufferUsages::MAP_WRITE)
+                || usage.contains(wgpu::BufferUsages::MAP_READ)
+            {
+                return Err(GpuError::Device(
+                    "cached UMA buffer must not request MAP_WRITE or MAP_READ".to_owned(),
+                ));
+            }
+            let vk_usage = vk_buffer_usage(usage);
+            let create_info = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk_usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            // SAFETY: `self.raw_device` is a live Vulkan device and `create_info` has non-zero size.
+            let vk_buffer = unsafe { self.raw_device.create_buffer(&create_info, None) }
+                .map_err(|error| GpuError::Device(format!("vkCreateBuffer failed: {error}")))?;
+            let mut buffer_guard = BufferGuard {
+                device: &self.raw_device,
+                buffer: Some(vk_buffer),
+            };
+            // SAFETY: `vk_buffer` is a valid buffer created on `self.raw_device`.
+            let requirements = unsafe { self.raw_device.get_buffer_memory_requirements(vk_buffer) };
+            let (mem_type_index, _, _, selected_coherent) = select_cached_uma_memory_type(
+                &self.mem_props,
+                requirements.memory_type_bits,
+                self.require_device_local,
+            )
+            .ok_or_else(|| {
+                GpuError::Device("buffer requirements exclude cached UMA memory types".to_owned())
+            })?;
+            let is_coherent = selected_coherent && !self.force_non_coherent;
+            let alloc_size = if is_coherent {
+                requirements.size
+            } else {
+                align_up_u64(requirements.size, self.non_coherent_atom_size)
+            };
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(alloc_size)
+                .memory_type_index(mem_type_index);
+            // SAFETY: `alloc_info` uses a valid memory type and non-zero size for `self.raw_device`.
+            let vk_memory = unsafe { self.raw_device.allocate_memory(&alloc_info, None) }
+                .map_err(|error| GpuError::Device(format!("vkAllocateMemory failed: {error}")))?;
+            let mut memory_guard = MemoryGuard {
+                device: &self.raw_device,
+                memory: Some(vk_memory),
+            };
+            // SAFETY: `vk_buffer` and `vk_memory` were created on `self.raw_device`
+            // with compatible memory type and `alloc_size >= requirements.size`.
+            unsafe { self.raw_device.bind_buffer_memory(vk_buffer, vk_memory, 0) }
+                .map_err(|error| GpuError::Device(format!("vkBindBufferMemory failed: {error}")))?;
+            // SAFETY: `vk_memory` is host-visible and not currently mapped; mapping
+            // `[0..alloc_size)` stays valid until `VkCachedAllocation::drop`.
+            let ptr = unsafe {
+                self.raw_device
+                    .map_memory(vk_memory, 0, alloc_size, vk::MemoryMapFlags::empty())
+            }
+            .map_err(|error| GpuError::Device(format!("vkMapMemory failed: {error}")))?;
+            let mapped_ptr = NonNull::new(ptr.cast::<u8>()).ok_or_else(|| {
+                // SAFETY: `vk_memory` was just mapped above.
+                unsafe { self.raw_device.unmap_memory(vk_memory) };
+                GpuError::Device("vkMapMemory returned NULL".to_owned())
+            })?;
+
+            // Zero-initialize the logical buffer range so `wgpu`'s `BufferInitTracker::new(0)`
+            // contract holds before any shader reads.
+            let size_usize = usize::try_from(size)
+                .map_err(|_| GpuError::Device("cached UMA buffer size exceeds usize".to_owned()))?;
+            // SAFETY: `mapped_ptr` is mapped for `alloc_size >= size` bytes and not yet shared.
+            unsafe { std::ptr::write_bytes(mapped_ptr.as_ptr(), 0, size_usize) };
+            if !is_coherent {
+                let flush_end = align_up_u64(size, self.non_coherent_atom_size).min(alloc_size);
+                let range = vk::MappedMemoryRange::default()
+                    .memory(vk_memory)
+                    .offset(0)
+                    .size(flush_end);
+                // SAFETY: `[0..flush_end)` is aligned to `non_coherent_atom_size` within `alloc_size`.
+                unsafe { self.raw_device.flush_mapped_memory_ranges(&[range]) }.map_err(
+                    |error| GpuError::Device(format!("vkFlushMappedMemoryRanges failed: {error}")),
+                )?;
+            }
+
+            let alloc = Arc::new(VkCachedAllocation {
+                raw_device: self.raw_device.clone(),
+                vk_buffer: buffer_guard.buffer.take().expect("buffer guard"),
+                vk_memory: memory_guard.memory.take().expect("memory guard"),
+                mapped_ptr,
+                alloc_size,
+                is_coherent,
+                non_coherent_atom_size: self.non_coherent_atom_size,
+            });
+            let keep_alive = Arc::clone(&alloc);
+            // SAFETY: `vk_buffer` is owned by `alloc`, which outlives `wgpu_hal`'s
+            // buffer via `keep_alive` in the drop callback.
+            let hal_buffer = unsafe {
+                wgpu::hal::vulkan::Buffer::from_raw_externally_owned(
+                    alloc.vk_buffer,
+                    Box::new(move || drop(keep_alive)),
+                )
+            };
+            // SAFETY: `hal_buffer` was created on `self.wgpu_device`'s raw device
+            // matching `size`, `usage` (without `MAP_WRITE`), and initialized above.
+            let buffer = unsafe {
+                self.wgpu_device.create_buffer_from_hal::<Vulkan>(
+                    hal_buffer,
+                    &wgpu::BufferDescriptor {
+                        label: Some(label),
+                        size,
+                        usage,
+                        mapped_at_creation: false,
+                    },
+                )
+            };
+            Ok(Box::new(VulkanCachedUmaBuffer {
+                alloc,
+                buffer,
+                size,
+            }))
+        }
+    }
+}
+
+/// Selected Vulkan `HOST_CACHED` UMA memory type metadata for diagnostics and
+/// benchmark reporting.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct VulkanCachedUmaInfo {
+    /// Vulkan memory type index chosen for cached UMA upload buffers.
+    pub memory_type_index: u32,
+    /// Raw `VkMemoryPropertyFlags` bitmask for the chosen memory type.
+    pub property_flags: u32,
+    /// Size in bytes of the backing Vulkan memory heap.
+    pub heap_size: u64,
+    /// Whether the chosen memory type includes `HOST_COHERENT`.
+    pub is_coherent: bool,
+    /// Device `limits.nonCoherentAtomSize` in bytes (clamped to >= 1).
+    pub non_coherent_atom_size: u64,
+}
+
+/// Probes `context` for a qualifying Vulkan `HOST_CACHED` UMA memory type.
+#[doc(hidden)]
+pub fn probe_vulkan_cached_uma(context: &GpuContext) -> Option<VulkanCachedUmaInfo> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        all(windows, target_pointer_width = "64")
+    ))]
+    {
+        vulkan::probe_info(context)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        all(windows, target_pointer_width = "64")
+    )))]
+    {
+        let _ = context;
+        None
+    }
+}
+
+/// Attaches the Vulkan `HOST_CACHED` UMA upload allocator to `context` when
+/// running on a qualifying integrated GPU.
+#[doc(hidden)]
+pub fn attach_vulkan_cached_uma(context: GpuContext) -> GpuContext {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        all(windows, target_pointer_width = "64")
+    ))]
+    {
+        vulkan::attach_cached_uma(context)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        all(windows, target_pointer_width = "64")
+    )))]
+    {
+        context
+    }
 }
 
 /// The Direct3D 12 side of the `_d3d12` calls: a context on the adapter of
@@ -3787,7 +4695,9 @@ mod d3d12 {
 
     use emberwave_core::gpu::{GpuContext, GpuOptions, PLANE_FORMAT, QueueTurns, SubmissionHooks};
     use wgpu::hal::api::Dx12;
-    use windows::Win32::Foundation::{HANDLE, LUID};
+    use windows::Win32::Foundation::{
+        CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, LUID,
+    };
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ID3D12Fence, ID3D12Resource,
@@ -3801,6 +4711,49 @@ mod d3d12 {
         EmberwaveD3D12Fence, EmberwaveStatus, EmberwaveTexture, Failure, Holds, Wrapping,
         creation_failure,
     };
+
+    /// A duplicated NT handle to a shared Direct3D 12 resource, retained so
+    /// `CompareObjectHandles` recognises wrappers of the same kernel object
+    /// even after the caller closes its input handles.
+    pub(super) struct SharedHandle(HANDLE);
+
+    // SAFETY: kernel handles in this process are not thread-affine.
+    unsafe impl Send for SharedHandle {}
+    // SAFETY: read-only handle comparisons and drop-time closing are safe across threads.
+    unsafe impl Sync for SharedHandle {}
+
+    impl Drop for SharedHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was obtained from `DuplicateHandle` in this process.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn raw_resource_ptr(texture: &wgpu::Texture) -> Option<*mut c_void> {
+        // SAFETY: only reads the HAL texture resource while the guard is held.
+        let hal = unsafe { texture.as_hal::<Dx12>() }?;
+        // SAFETY: `hal` is a live HAL texture whose raw resource stays valid for the guard's lifetime.
+        let raw = unsafe { hal.raw_resource() };
+        Some(windows::core::Interface::as_raw(raw))
+    }
+
+    /// Whether `a` and `b` refer to the same underlying Direct3D 12 resource.
+    pub(super) fn same_resource(a: &EmberwaveTexture, b: &EmberwaveTexture) -> bool {
+        if let (Some(ah), Some(bh)) = (&a.d3d12_handle, &b.d3d12_handle) {
+            // SAFETY: both handles are live duplicated handles owned by `SharedHandle`.
+            if unsafe { CompareObjectHandles(ah.0, bh.0) }.as_bool() {
+                return true;
+            }
+        }
+        if let (Some(a_raw), Some(b_raw)) =
+            (raw_resource_ptr(&a.texture), raw_resource_ptr(&b.texture))
+        {
+            return a_raw == b_raw;
+        }
+        false
+    }
 
     fn no_gpu(message: impl Into<String>) -> Failure {
         Failure(EmberwaveStatus::NoGpu, message.into())
@@ -3977,21 +4930,45 @@ mod d3d12 {
         if has(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
             usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
         }
-        let fillable = match wrapping.holds {
-            Holds::Picture => {
-                (width * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-                    || usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-            }
-            Holds::Plane(_) | Holds::Chroma => true,
-        };
         // An encode only samples the texture (decision D62).
-        if !wrapping.read && !fillable {
-            return Err(Failure::argument(
-                "a draw fills the picture's texture where its width is not a multiple of 64 \
-                 pixels, and needs D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET \
-                 (D3D11_BIND_RENDER_TARGET)",
-            ));
+        if !wrapping.read {
+            let fillable = match wrapping.holds {
+                Holds::Picture => {
+                    (width * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                        || usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                }
+                Holds::Plane(_) | Holds::Chroma => true,
+            };
+            if !fillable {
+                return Err(Failure::argument(
+                    "a draw fills the picture's texture where its width is not a multiple of \
+                     64 pixels, and needs D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET \
+                     (D3D11_BIND_RENDER_TARGET)",
+                ));
+            }
         }
+
+        let current_process = HANDLE(-1isize as *mut c_void);
+        let mut dup = HANDLE::default();
+        // SAFETY: `handle` opened a live resource in this process above, and `dup`
+        // receives a duplicated handle owned by `SharedHandle`.
+        unsafe {
+            DuplicateHandle(
+                current_process,
+                HANDLE(handle),
+                current_process,
+                &mut dup,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .map_err(|error| {
+            Failure::argument(format!(
+                "failed to duplicate the shared texture handle: {error}"
+            ))
+        })?;
+        let shared_handle = SharedHandle(dup);
 
         let size = wgpu::Extent3d {
             width,
@@ -4033,6 +5010,7 @@ mod d3d12 {
         };
         let mut wrapped = EmberwaveTexture::wrap(wrapping, texture, true);
         wrapped.d3d12 = true;
+        wrapped.d3d12_handle = Some(shared_handle);
         Ok(wrapped)
     }
 
@@ -4234,6 +5212,8 @@ pub unsafe extern "C" fn emberwave_decoder_create(
             vulkan: context.vulkan,
             d3d12: context.d3d12,
             turns: context.context.queue_turns().cloned(),
+            submissions: Arc::clone(&context.submissions),
+            last_submission: AtomicU64::new(0),
         });
         // SAFETY: checked by the first output() above.
         unsafe { decoder.write(Box::into_raw(boxed)) };
@@ -4324,6 +5304,62 @@ pub unsafe extern "C" fn emberwave_decoder_push_packet(
         // SAFETY: as the caller promises.
         let bytes = unsafe { input(data, size) }?;
         Ok(decoder.decoder.push_packet(bytes)?)
+    })
+}
+
+/// Feeds contiguous record-framed spans for the current frame without an
+/// intermediate frame copy.
+///
+/// The spans are read in order as a single record-framed byte stream (start of
+/// frame headers, coded 32x32 blocks, and `0xFFFFFFFF` RTP padding records),
+/// and records may straddle span boundaries. Semantics on rejected or stale
+/// records match `emberwave_decoder_push_packet`.
+///
+/// # Safety
+///
+/// `decoder` is a live decoder that no other thread is using, `spans` points
+/// to `count` readable `EmberwaveSpan` entries (or is `NULL` when `count` is 0),
+/// and each span's `data` points to `size` readable bytes (or is `NULL` when
+/// `size` is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emberwave_decoder_push_spans(
+    decoder: *mut EmberwaveDecoder,
+    spans: *const EmberwaveSpan,
+    count: usize,
+) -> EmberwaveStatus {
+    run(|| {
+        // SAFETY: as the caller promises.
+        let decoder = unsafe { live_mut(decoder) }?;
+        if count == 0 {
+            return Ok(());
+        }
+        if spans.is_null() {
+            return Err(Failure::argument("spans is NULL"));
+        }
+        if count
+            .checked_mul(std::mem::size_of::<EmberwaveSpan>())
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return Err(Failure::argument("count is too large"));
+        }
+        // SAFETY: not NULL, within isize::MAX bytes, and the caller promises `count` entries.
+        let raw_spans = unsafe { std::slice::from_raw_parts(spans, count) };
+        const STACK_SPANS: usize = 512;
+        if count <= STACK_SPANS {
+            let mut slices = [&[][..]; STACK_SPANS];
+            for (dst, span) in slices[..count].iter_mut().zip(raw_spans) {
+                // SAFETY: as the caller promises for each span.
+                *dst = unsafe { input(span.data, span.size) }?;
+            }
+            Ok(decoder.decoder.push_record_spans(&slices[..count])?)
+        } else {
+            let mut slices = Vec::with_capacity(count);
+            for span in raw_spans {
+                // SAFETY: as the caller promises for each span.
+                slices.push(unsafe { input(span.data, span.size) }?);
+            }
+            Ok(decoder.decoder.push_record_spans(&slices)?)
+        }
     })
 }
 
@@ -4698,13 +5734,12 @@ pub unsafe extern "C" fn emberwave_texture_from_metal(
 /// Wraps the caller's own Metal texture, `metal`, for the Y, Cb or Cr plane
 /// of the pictures of `decoder`, as `emberwave_texture_create_plane` makes
 /// one: `plane` is `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or
-/// `EMBERWAVE_PLANE_CR`. As for `emberwave_texture_from_metal`, but the
-/// texture is `MTLPixelFormatR8Unorm` of the plane's size, and as a decode
-/// copies a plane, not framebuffer-only. When all three textures of a decode
-/// have `MTLTextureUsageShaderWrite`, the decode stores the planes into them
-/// from its shaders instead, which takes less time (decision D52). A Metal
-/// texture can be wrapped for more than one plane, but a decode refuses it in
-/// two of them.
+/// `EMBERWAVE_PLANE_CR`. As for `emberwave_texture_from_metal`, of the
+/// plane's size, in `MTLPixelFormatR8Unorm` and not framebuffer-only; when all
+/// three textures of a decode have `MTLTextureUsageShaderWrite`, the decode
+/// stores the planes into them from its shaders instead (decision D52). A
+/// Metal texture can be wrapped for more than one plane, but a decode refuses
+/// it in two of them.
 ///
 /// # Safety
 ///
@@ -4835,6 +5870,7 @@ unsafe fn metal_import(
     wrapping: &Wrapping<'_>,
     metal: *mut c_void,
 ) -> Result<EmberwaveTexture, Failure> {
+    use emberwave_core::gpu::PLANE_FORMAT;
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
     use objc2_metal::{
@@ -4860,7 +5896,7 @@ unsafe fn metal_import(
     let (width, height) = wrapping.size();
     let format = metal.pixelFormat();
     let format = match wrapping.holds {
-        Holds::Plane(_) if format == MTLPixelFormat::R8Unorm => emberwave_core::gpu::PLANE_FORMAT,
+        Holds::Plane(_) if format == MTLPixelFormat::R8Unorm => PLANE_FORMAT,
         Holds::Chroma if format == MTLPixelFormat::RG8Unorm => wgpu::TextureFormat::Rg8Unorm,
         Holds::Picture if format == MTLPixelFormat::RGBA8Unorm => wgpu::TextureFormat::Rgba8Unorm,
         Holds::Picture if format == MTLPixelFormat::BGRA8Unorm => wgpu::TextureFormat::Bgra8Unorm,
@@ -5018,9 +6054,9 @@ unsafe fn metal_import(
 /// `texture` is `NULL`, or a texture from `emberwave_texture_create`,
 /// `emberwave_texture_create_plane`, or one of the functions that wrap a
 /// texture or an image of the caller's (`emberwave_texture_from_*`) that has
-/// not been destroyed and that no other thread is using. A Metal texture of one emberwave made goes with
-/// it unless the caller retained it; of one that wraps a texture of the
-/// caller's, only emberwave's reference goes.
+/// not been destroyed and that no other thread is using. A Metal texture of
+/// one emberwave made goes with it unless the caller retained it; of one that
+/// wraps a texture of the caller's, only emberwave's reference goes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn emberwave_texture_destroy(texture: *mut EmberwaveTexture) {
     if !texture.is_null() {
@@ -5258,24 +6294,24 @@ fn require_shared_queue(decoder: &EmberwaveDecoder) -> Result<(), Failure> {
 
 /// Decodes the frame received so far into its Y, Cb and Cr planes in `y`,
 /// `cb` and `cr` on the GPU, then waits for the GPU: when this returns,
-/// the textures hold the planes, for the caller's graphics API to read on any
-/// queue of the device. They hold the samples of the stream, as
-/// `emberwave_decoder_decode_yuv` writes them, which the caller converts to
+/// the textures hold the planes, the 8-bit samples of the stream as
+/// `emberwave_decoder_decode_yuv` writes them, for the caller's graphics
+/// API to read on any queue of the device. The caller converts them to
 /// colours itself, with the matrix, range and chroma siting the stream
 /// signals (`emberwave_probe_packet`) or that it knows better. In 4:2:0 a
 /// chroma sample sits vertically halfway between two rows of luma, and
 /// horizontally halfway between two luma samples with
 /// `EMBERWAVE_SITING_CENTER`, on the left one with `EMBERWAVE_SITING_LEFT`.
-/// The planes never go through CPU memory: on Metal the decode stores them
-/// into the textures from its shaders when all three allow it, and copies
+/// The planes never go through CPU memory: on Metal the decodes store them
+/// into the textures from their shaders when all three allow it, and copy
 /// them in otherwise (decision D52). Blocks that did not arrive decode as
 /// zeros, or are concealed (`emberwave_decoder_set_concealment`).
 ///
 /// Each texture is one for that plane, from `emberwave_texture_create_plane`,
 /// `emberwave_texture_from_metal_plane` or
 /// `emberwave_texture_from_vulkan_plane`, on a decoder of the same context,
-/// picture size and chroma format, and no Metal texture serves two planes.
-/// Another, a texture of the RGB picture included, gives
+/// picture size and chroma format, and no Vulkan image or Metal texture may
+/// serve two planes. Another, a texture of the RGB picture included, gives
 /// `EMBERWAVE_STATUS_INVALID_ARGUMENT` and leaves the frame to decode, as
 /// does a texture shared from Direct3D, which takes
 /// `emberwave_decoder_submit_plane_textures_d3d12`. As
@@ -5313,6 +6349,7 @@ pub unsafe extern "C" fn emberwave_decoder_decode_plane_textures(
                 ]
             };
             distinct_metal(&textures)?;
+            distinct_images(&textures)?;
             refuse_d3d12(&textures)?;
             let targets = textures.map(|texture| &texture.view);
             decoder
@@ -5685,10 +6722,12 @@ fn rgb_order(format: u32) -> Result<RgbOrder, Failure> {
 /// picture in CPU memory and into the same bytes (decision D65). The
 /// textures are on the encoder's context, with the sizes of what they hold:
 /// the caller's, from `emberwave_texture_from_metal_source` or
-/// `emberwave_texture_from_vulkan_source`, or textures that decodes put
-/// planes or pictures into. Others give `EMBERWAVE_STATUS_INVALID_ARGUMENT`
-/// before any work on the GPU, textures shared from Direct3D included, which
-/// take `emberwave_encoder_encode_textures_d3d12`. A budget too small gives
+/// `emberwave_texture_from_vulkan_source`, or from a decode,
+/// `emberwave_decoder_decode_texture` and
+/// `emberwave_decoder_decode_plane_textures`. Others give
+/// `EMBERWAVE_STATUS_INVALID_ARGUMENT` before any work on the GPU, textures
+/// shared from Direct3D included, which take
+/// `emberwave_encoder_encode_textures_d3d12`. A budget too small gives
 /// `EMBERWAVE_STATUS_BUFFER_TOO_SMALL`, as for `emberwave_encoder_encode`,
 /// once the GPU has encoded the picture: no frame then, and the sequence
 /// number does not move.
@@ -6221,5 +7260,221 @@ mod tests {
             vk::make_api_version(1, 1, 3, 0),
             tegra_1_1.min(vk::API_VERSION_1_3)
         ));
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        all(windows, target_pointer_width = "64")
+    ))]
+    fn read_plane_texture_r8(context: &GpuContext, texture: &wgpu::Texture) -> Vec<u8> {
+        let width = texture.width();
+        let height = texture.height();
+        let padded =
+            width.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = context.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test cached uma readback"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = context
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        context.queue().submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |res| res.expect("map"));
+        context
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let mapped = slice.get_mapped_range().expect("mapped");
+        mapped
+            .chunks(padded as usize)
+            .flat_map(|row| row[..width as usize].iter().copied())
+            .collect()
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        all(windows, target_pointer_width = "64")
+    ))]
+    #[test]
+    fn vulkan_cached_allocator_and_non_coherent_flush_work_end_to_end() {
+        use emberwave_core::bitstream::{
+            ChromaSubsampling, Component, FrameAssembler, FrameLayout,
+        };
+        use emberwave_core::gpu::{Decoder, GpuOptions};
+
+        let mut options = GpuOptions::from_env().unwrap_or_default();
+        options.backends = wgpu::Backends::VULKAN;
+        let Ok(base) = GpuContext::new(&options) else {
+            assert!(
+                std::env::var_os("EMBERWAVE_REQUIRE_GPU").is_none_or(|v| v.is_empty()),
+                "no GPU"
+            );
+            return;
+        };
+        let Some(alloc) = vulkan::VulkanCachedUmaAllocator::new_for_test(&base, true) else {
+            return;
+        };
+        let alloc: std::sync::Arc<dyn emberwave_core::gpu::CachedUmaAllocator> =
+            std::sync::Arc::new(alloc);
+
+        // Direct buffer allocation, range merging/flush, and drop lifecycle works on any Vulkan GPU.
+        let mut buf = alloc
+            .allocate(
+                "test cached uma",
+                4096,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            )
+            .expect("allocate cached buffer");
+        buf.as_mut_bytes()[0..16].copy_from_slice(&[0x5Au8; 16]);
+        buf.as_mut_bytes()[2048..2064].copy_from_slice(&[0xA5u8; 16]);
+        buf.flush_ranges(&[(0, 16), (12, 8), (2048, 16), (0, 0)])
+            .expect("flush non-coherent ranges");
+        buf.buffer().destroy();
+        drop(buf);
+
+        // Full Decoder Stage 1 + Stage 2 pipeline runs whenever the adapter has `shares_uploads()`.
+        if !base.shares_uploads() {
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/noise_192x136_420.pwv1");
+        let bytes = std::fs::read(&path).expect("testdata");
+        let file = emberwave_core::bitstream::Pwv1File::parse(&bytes).expect("pwv1");
+        let frames: Vec<&[u8]> = file.frames().map(|r| r.expect("frame")).collect();
+
+        // Build a > 64 KiB synthetic frame to exercise buffer growth & Stage 2 spill+grow.
+        let mut enc = emberwave_core::encode::Encoder::new(
+            512,
+            288,
+            ChromaSubsampling::Yuv420,
+            emberwave_core::encode::Signalling::default(),
+        )
+        .expect("encoder");
+        let mut s = 0xCAFE_BABEu32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s as u8
+        };
+        let large_y: Vec<u8> = (0..512 * 288).map(|_| next()).collect();
+        let large_c: Vec<u8> = (0..256 * 144).map(|_| next()).collect();
+        let large_frame = enc
+            .encode([&large_y, &large_c, &large_c], 4_000_000)
+            .expect("encode large");
+        assert!(large_frame.len() > 64 * 1024);
+
+        for direct in [false, true] {
+            let ctx = GpuContext::new(&options).expect("ctx");
+            let test_alloc = std::sync::Arc::new(
+                vulkan::VulkanCachedUmaAllocator::new_for_test(&ctx, true).unwrap(),
+            );
+            let ctx = ctx
+                .with_cached_uma(test_alloc)
+                .with_direct_uma_assembly(direct);
+            let mut dec = Decoder::new(&ctx, 192, 136, ChromaSubsampling::Yuv420).expect("dec");
+            let mut ref_dec =
+                Decoder::new(&base, 192, 136, ChromaSubsampling::Yuv420).expect("ref_dec");
+
+            // Ring wrapping (> 3 frames) with multi-span record pushing.
+            let mut textures = Vec::new();
+            let mut expected = Vec::new();
+            for frame in frames.iter().cycle().take(7) {
+                expected.push(ref_dec.decode(frame).expect("ref"));
+                let ts =
+                    Component::ALL.map(|c| dec.create_plane_texture(c).expect("plane texture"));
+                let views = ts
+                    .each_ref()
+                    .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+                dec.clear();
+                let spans: Vec<&[u8]> = frame.chunks(1400).collect();
+                dec.push_record_spans(&spans).expect("spans");
+                dec.submit_assembled_to_plane_textures(views.each_ref())
+                    .expect("submit");
+                textures.push(ts);
+            }
+            ctx.device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            for (idx, (ts, want)) in textures.iter().zip(&expected).enumerate() {
+                for (c, texture) in Component::ALL.into_iter().zip(ts) {
+                    assert_eq!(
+                        read_plane_texture_r8(&ctx, texture),
+                        want.planes[c.index()].data,
+                        "direct={direct} ring frame {idx} {c:?}"
+                    );
+                }
+            }
+
+            // Resize > 64 KiB and Stage 2 spill+grow.
+            let mut large_dec =
+                Decoder::new(&ctx, 512, 288, ChromaSubsampling::Yuv420).expect("large dec");
+            let mut large_ref =
+                Decoder::new(&base, 512, 288, ChromaSubsampling::Yuv420).expect("large ref");
+            let want_large = large_ref.decode(&large_frame).expect("want large");
+            assert_eq!(
+                large_dec.decode(&large_frame).expect("got large 1"),
+                want_large
+            );
+            assert_eq!(
+                large_dec.decode(&large_frame).expect("got large 2"),
+                want_large
+            );
+
+            // Concealment on partial frame.
+            let layout = FrameLayout::new(192, 136, ChromaSubsampling::Yuv420).expect("layout");
+            let mut conceal_dec =
+                Decoder::new(&ctx, 192, 136, ChromaSubsampling::Yuv420).expect("conceal dec");
+            conceal_dec.set_concealment(true);
+            let _ = conceal_dec.decode(frames[0]).expect("full");
+            let mut concealer = emberwave_core::cpu::Concealer::new();
+            let mut asm = FrameAssembler::new(layout.clone());
+            asm.push_packet(frames[0]).expect("cpu full");
+            let _ = concealer.decode(&asm.frame(), false).expect("cpu conceal");
+            let mut pos = 8usize;
+            let mut last = 8usize;
+            while pos + 8 <= frames[1].len() {
+                let words = usize::from(
+                    u16::from_le_bytes([frames[1][pos + 2], frames[1][pos + 3]]) & 0xfff,
+                );
+                last = pos;
+                pos += words * 4;
+            }
+            let partial = &frames[1][..last];
+            conceal_dec.clear();
+            conceal_dec.push_packet(partial).expect("push partial");
+            let got_conceal = conceal_dec.decode_assembled().expect("gpu conceal");
+            let mut part_asm = FrameAssembler::new(layout);
+            part_asm.push_packet(partial).expect("cpu partial");
+            let want_conceal = concealer
+                .decode(&part_asm.frame(), true)
+                .expect("cpu partial conceal");
+            for c in Component::ALL {
+                assert_eq!(
+                    got_conceal.planes[c.index()].data,
+                    want_conceal.planes[c.index()].to_unorm8(),
+                    "direct={direct} {c:?}"
+                );
+            }
+        }
     }
 }

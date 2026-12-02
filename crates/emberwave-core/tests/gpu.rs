@@ -766,13 +766,13 @@ fn planes_stored_into_textures_are_the_copied_planes() {
 
 #[test]
 fn frames_written_in_place_decode_as_copied_ones() {
-    // On Metal on Apple silicon the decodes that wait write a frame where the
-    // shaders read it; elsewhere, and with `shared_uploads` off, it goes
-    // through an upload buffer and copies (decision D53).
+    // On unified-memory integrated GPUs (Metal on Apple silicon and Vulkan
+    // integrated GPUs), decodes write a frame where the shaders read it;
+    // discrete GPUs and `shared_uploads = false` keep staging copies (decision D53).
     let context = gpu_or_return!();
     let info = context.adapter_info();
-    let shares =
-        info.backend == wgpu::Backend::Metal && info.device_type == wgpu::DeviceType::IntegratedGpu;
+    let shares = matches!(info.backend, wgpu::Backend::Metal | wgpu::Backend::Vulkan)
+        && info.device_type == wgpu::DeviceType::IntegratedGpu;
     assert_eq!(context.shares_uploads(), shares);
     let options = {
         let mut options = common::options();
@@ -1356,6 +1356,8 @@ fn conceal_like_the_cpu(
         .map_or(layout.block_count(), |(.., band)| band.first_block);
     let mut decoder = decoder_for(context, layout);
     decoder.set_concealment(true);
+    let mut tex_decoder = decoder_for(context, layout);
+    tex_decoder.set_concealment(true);
     let mut on = true;
     let mut concealer = cpu::Concealer::new();
     let color = ColorParams::default();
@@ -1409,14 +1411,17 @@ fn conceal_like_the_cpu(
             .collect();
         let mut assembler = FrameAssembler::new(layout.clone());
         decoder.clear();
+        tex_decoder.clear();
         for packet in &kept {
             decoder.push_packet(packet).unwrap();
+            tex_decoder.push_packet(packet).unwrap();
             assembler.push_packet(packet).unwrap();
         }
         let partial = assembler.received_blocks() < assembler.total_blocks();
         if rng.next().is_multiple_of(8) {
             on = !on;
             decoder.set_concealment(on);
+            tex_decoder.set_concealment(on);
         }
         let path = rng.next() % 4;
         let what = format!(
@@ -1426,29 +1431,68 @@ fn conceal_like_the_cpu(
             layout.chroma(),
             partial && on
         );
+        // Check bit-exact concealed bands on `Read::Yuv` (`self.pyramid`) and
+        // pixel parity across all `texture_idwt` decode paths (`1..=3`, with `0`
+        // already verified on `decoder`).
+        let yuv = decoder.decode_assembled().unwrap();
         match path {
-            0 => {
-                decoder.decode_assembled().unwrap();
-            }
             1 => {
-                decoder.decode_assembled_rgb(&color).unwrap();
+                let rgb = tex_decoder.decode_assembled_rgb(&color).unwrap();
+                let expected = yuv_to_rgb8(
+                    [
+                        &yuv.planes[0].data,
+                        &yuv.planes[1].data,
+                        &yuv.planes[2].data,
+                    ],
+                    layout.width(),
+                    layout.height(),
+                    layout.chroma(),
+                    &color,
+                )
+                .unwrap();
+                let diff = max_abs_diff(&expected, &rgb.data);
+                assert!(diff <= 4, "{what}: rgb max |diff| {diff}");
             }
-            2 => {
-                let textures = Component::ALL.map(|c| decoder.create_plane_texture(c).unwrap());
+            0 | 2 => {
+                let textures = Component::ALL.map(|c| tex_decoder.create_plane_texture(c).unwrap());
                 let views = textures
                     .each_ref()
                     .map(|t| t.create_view(&Default::default()));
-                decoder
+                tex_decoder
                     .submit_assembled_to_plane_textures([&views[0], &views[1], &views[2]])
                     .unwrap();
+                for (c, texture) in textures.iter().enumerate() {
+                    let actual = read_texture(context, texture);
+                    let diff = max_abs_diff(&yuv.planes[c].data, &actual);
+                    assert!(diff <= 2, "{what}: plane {c} max |diff| {diff}");
+                }
             }
             _ => {
-                let texture = decoder
+                let texture = tex_decoder
                     .create_texture(wgpu::TextureFormat::Bgra8Unorm)
                     .unwrap();
-                decoder
+                tex_decoder
                     .submit_assembled_to_texture(&color, &texture.create_view(&Default::default()))
                     .unwrap();
+                let bgra = read_texture(context, &texture);
+                let actual: Vec<u8> = bgra
+                    .chunks_exact(4)
+                    .flat_map(|px| [px[2], px[1], px[0]])
+                    .collect();
+                let expected = yuv_to_rgb8(
+                    [
+                        &yuv.planes[0].data,
+                        &yuv.planes[1].data,
+                        &yuv.planes[2].data,
+                    ],
+                    layout.width(),
+                    layout.height(),
+                    layout.chroma(),
+                    &color,
+                )
+                .unwrap();
+                let diff = max_abs_diff(&expected, &actual);
+                assert!(diff <= 4, "{what}: texture max |diff| {diff}");
             }
         }
         let last = concealer.bands().cloned();
@@ -1809,6 +1853,119 @@ fn synthetic_frames_dequantise_identically_on_gpu_and_cpu() {
         missing.is_empty(),
         "quantiser codes never decoded: {missing:?}"
     );
+}
+
+fn hand_block(
+    block_index: u32,
+    ballot: u16,
+    controls: &[u16],
+    qscales: &[u8],
+    planes: &[u8],
+    signs: &[u8],
+) -> Vec<u8> {
+    assert_eq!(controls.len(), ballot.count_ones() as usize);
+    assert_eq!(qscales.len(), ballot.count_ones() as usize);
+    let mut body = Vec::new();
+    for &c in controls {
+        body.extend_from_slice(&c.to_le_bytes());
+    }
+    body.extend_from_slice(qscales);
+    body.extend_from_slice(planes);
+    body.extend_from_slice(signs);
+    while (8 + body.len()) % 4 != 0 {
+        body.push(0);
+    }
+    let words = (8 + body.len()) / 4;
+    let word0 = u32::from(ballot) | ((words as u32) << 16) | (1 << 28);
+    let word1 = 8u32 | (block_index << 8);
+    [word0.to_le_bytes().as_slice(), &word1.to_le_bytes(), &body].concat()
+}
+
+fn wrap_frame(layout: &FrameLayout, blocks: &[Vec<u8>]) -> Vec<u8> {
+    let word0 = (layout.width() - 1) | ((layout.height() - 1) << 14) | (1 << 28) | (1 << 31);
+    let chroma_bit = u32::from(layout.chroma() == ChromaSubsampling::Yuv444) << 26;
+    let word1 = (blocks.len() as u32) | chroma_bit;
+    let mut out = [word0.to_le_bytes().as_slice(), &word1.to_le_bytes()].concat();
+    for block in blocks {
+        out.extend_from_slice(block);
+    }
+    out
+}
+
+#[test]
+fn sparse_dirty_ballots_and_missing_blocks_clear_bit_exactly() {
+    let context = gpu_or_return!();
+    let layout = FrameLayout::new(128, 128, ChromaSubsampling::Yuv420).unwrap();
+    let mut decoder = decoder_for(context, &layout);
+
+    // Frame 0: block 0 sets all 16 8x8 blocks; block 12 (level 3 detail) sets 4 8x8 blocks.
+    let f0 = wrap_frame(
+        &layout,
+        &[
+            hand_block(
+                0,
+                0xFFFF,
+                &[0x0001; 16],
+                &[0x40; 16],
+                &[0xFF; 16],
+                &[0xAA; 16],
+            ),
+            hand_block(
+                12,
+                0b1010_0101,
+                &[0x0001; 4],
+                &[0x40; 4],
+                &[0xFF; 4],
+                &[0x55; 4],
+            ),
+        ],
+    );
+    // Frame 1: block 0 shrinks to only 8x8 #0; block 12 goes missing (must clear);
+    // block 13 arrives for the first time with a sparse ballot.
+    let f1 = wrap_frame(
+        &layout,
+        &[
+            hand_block(0, 0x0001, &[0x0001], &[0x40], &[0x0F], &[0x03]),
+            hand_block(13, 0x8000, &[0x0001], &[0x40], &[0xF0], &[0x0C]),
+        ],
+    );
+    // Frame 2: block 0 keeps ballot bit 0 set but sets control_word = 0 (must zero 8x8 #0);
+    // block 13 shrinks to ballot = 0.
+    let f2 = wrap_frame(
+        &layout,
+        &[
+            hand_block(0, 0x0001, &[0x0000], &[0x40], &[], &[]),
+            hand_block(13, 0x0000, &[], &[], &[], &[]),
+        ],
+    );
+    // Frame 3 & 4: completely empty frames (clear_blocks on frame 3, zero work on frame 4).
+    let f3 = wrap_frame(&layout, &[]);
+    let f4 = wrap_frame(&layout, &[]);
+    // Frame 5: re-activate block 12 after clearing.
+    let f5 = wrap_frame(
+        &layout,
+        &[hand_block(12, 0x0001, &[0x0001], &[0x40], &[0x01], &[0x01])],
+    );
+
+    for (step, bytes) in [f0, f1, f2, f3, f4, f5].iter().enumerate() {
+        decoder.clear();
+        decoder.push_packet(bytes).unwrap();
+        decoder.decode_assembled().unwrap();
+
+        let assembler = assembled(&layout, bytes);
+        let bands = cpu::dequant::dequantize(&assembler.frame()).unwrap();
+        for (component, level, band, _) in layout.bands() {
+            let expected = bands.plane(component, level, band).unwrap();
+            let actual = decoder.read_band(component, level, band).unwrap().unwrap();
+            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "step {step} {component:?} level {level} {band:?} sample {i}: {a} vs {e}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -2214,6 +2371,396 @@ fn encoding_into_a_callers_encoder_gives_the_same_picture() {
         assert_eq!(
             from_both.data,
             decoder.decode_rgb(frame, &color).unwrap().data
+        );
+    }
+}
+
+#[test]
+fn context_reports_shared_uploads_according_to_backend_and_options() {
+    let options = common::options();
+    let Some(context) = create_context(&options) else {
+        return;
+    };
+    let info = context.adapter_info();
+    let expected = match info.backend {
+        wgpu::Backend::Metal => true,
+        wgpu::Backend::Vulkan => info.device_type == wgpu::DeviceType::IntegratedGpu,
+        _ => false,
+    };
+    assert_eq!(context.shares_uploads(), expected);
+
+    let mut strict = options;
+    strict.strict_webgpu = true;
+    if let Some(strict_ctx) = create_context(&strict) {
+        assert!(!strict_ctx.shares_uploads());
+    }
+}
+
+#[test]
+fn pipelined_submit_to_plane_textures_cycles_upload_ring_past_three_frames() {
+    let context = gpu_or_return!();
+    let (layout, frames) = vector_frames("noise_192x136_420");
+    let mut decoder = decoder_for(context, &layout);
+    let mut reference = decoder_for(context, &layout);
+
+    const IN_FLIGHT: usize = 8;
+    let target_sets: Vec<[wgpu::Texture; 3]> = (0..IN_FLIGHT)
+        .map(|_| {
+            Component::ALL.map(|component| {
+                decoder
+                    .create_plane_texture(component)
+                    .expect("plane texture")
+            })
+        })
+        .collect();
+    let expected: Vec<_> = frames
+        .iter()
+        .cycle()
+        .take(IN_FLIGHT)
+        .map(|frame| reference.decode(frame).expect("reference decode"))
+        .collect();
+
+    for (frame, targets) in frames.iter().cycle().take(IN_FLIGHT).zip(&target_sets) {
+        let views = targets
+            .each_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+        decoder.clear();
+        decoder.push_packet(frame).expect("packet");
+        decoder
+            .submit_assembled_to_plane_textures(views.each_ref())
+            .expect("submit assembled to plane textures");
+    }
+
+    for (index, (targets, want)) in target_sets.iter().zip(&expected).enumerate() {
+        for (component, texture) in Component::ALL.into_iter().zip(targets) {
+            assert_eq!(
+                read_texture(context, texture),
+                want.planes[component.index()].data,
+                "frame {index}, component {component:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_webgpu_and_shader_f16_8bit_precision_match_reference() {
+    let _base_context = gpu_or_return!();
+
+    // strict_webgpu must always keep SHADER_F16 disabled even on capable adapters.
+    let mut strict_opts = common::options();
+    strict_opts.strict_webgpu = true;
+    strict_opts.shader_f16 = true;
+    if let Some(strict_ctx) = create_context(&strict_opts) {
+        assert!(
+            !strict_ctx
+                .device()
+                .features()
+                .contains(wgpu::Features::SHADER_F16),
+            "strict_webgpu must not request SHADER_F16"
+        );
+    }
+
+    let mut f16_opts = common::options();
+    f16_opts.shader_f16 = true;
+    let f16_context = create_context(&f16_opts);
+    let f16_enabled = f16_context
+        .as_ref()
+        .filter(|ctx| ctx.device().features().contains(wgpu::Features::SHADER_F16));
+
+    if let Some(ctx) = f16_enabled {
+        // Exercise the packed 8-bit SHADER_F16 decode path (`IDWT_F16`)
+        // against the upstream FP16 reference (`Reference::Default >= 60 dB`).
+        let mut worst_8b = f64::INFINITY;
+        for name in vector_names() {
+            let reference = read_reference(&name, Reference::Default);
+            let (layout, frames) = vector_frames(&name);
+            let mut decoder = decoder_for(ctx, &layout);
+            for (index, frame) in frames.iter().enumerate() {
+                let decoded = decoder.decode(frame).expect("shader_f16 GPU decode");
+                assert_matches_reference(
+                    &name,
+                    index,
+                    &decoded,
+                    &reference.frames[index],
+                    Reference::Default,
+                    &mut worst_8b,
+                );
+            }
+        }
+        assert!(
+            worst_8b >= Reference::Default.min_psnr(),
+            "shader_f16 8-bit worst PSNR {worst_8b:.2} dB"
+        );
+    }
+}
+
+#[test]
+fn dequant_quads_wide_bitplanes_and_edge_mirror_match_cpu() {
+    let context = gpu_or_return!();
+
+    // Exercise 1..=8, 9..=16, and >16 bitplanes across every payload word
+    // alignment (byte_offset & 3 in 0..=3) on both texture-IDWT (128x128)
+    // and portable-IDWT (160x128) paths, plus small-frame (64x64) edge clamping.
+    for (width, height, expect_tex) in [(128u32, 128u32, true), (160u32, 128u32, false)] {
+        let layout = FrameLayout::new(width, height, ChromaSubsampling::Yuv420).unwrap();
+        let mut decoder = decoder_for(context, &layout);
+        let plane_textures = Component::ALL.map(|component| {
+            decoder
+                .create_plane_texture(component)
+                .expect("plane texture")
+        });
+        let plane_views = plane_textures
+            .each_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+
+        for &(planes, align_blocks) in &[
+            (1u8, 1usize),  // tables_end = 11 -> offset % 4 == 3
+            (4u8, 2usize),  // tables_end = 14 -> offset % 4 == 2
+            (8u8, 3usize),  // tables_end = 17 -> offset % 4 == 1
+            (9u8, 4usize),  // tables_end = 20 -> offset % 4 == 0
+            (12u8, 1usize), // 9..=16 spanning word boundaries
+            (16u8, 2usize), // 9..=16 max width
+            (17u8, 3usize), // >16 fallback
+            (18u8, 4usize), // >16 max width
+        ] {
+            let base_planes = planes.min(15);
+            let extra = u16::from(planes - base_planes);
+            let ballot = (1u16 << align_blocks) - 1;
+            let mut controls = vec![0u16; align_blocks];
+            // Subblock 0 sits at (0..4, 0..2) inside L4 LL.
+            controls[0] = extra;
+            // Choose scale so even 18-bit magnitudes stay well within [0, 1] after IDWT.
+            let quant_code = 208u32; // (8 + 0) * 2^(1 - 26) = 2^-22
+            let mut qscales = vec![0u8; align_blocks];
+            qscales[0] = base_planes;
+            // Distinct bit pattern per plane for subblock 0, then zeros for subblocks 1..7.
+            let mut plane_bytes: Vec<u8> = (0..usize::from(planes))
+                .map(|p| {
+                    let v = 0xA5u8.rotate_left(p as u32) ^ ((p as u8).wrapping_mul(29));
+                    if v == 0 { 0x5Au8 } else { v }
+                })
+                .collect();
+            plane_bytes.resize(usize::from(planes) + 7 * usize::from(base_planes), 0);
+            let signs = [0x5Au8];
+
+            let mut body = Vec::new();
+            for &c in &controls {
+                body.extend_from_slice(&c.to_le_bytes());
+            }
+            body.extend_from_slice(&qscales);
+            body.extend_from_slice(&plane_bytes);
+            body.extend_from_slice(&signs);
+            while (8 + body.len()) % 4 != 0 {
+                body.push(0);
+            }
+            let words = (8 + body.len()) / 4;
+            let word0 = u32::from(ballot) | ((words as u32) << 16) | (1 << 28);
+            let word1 = quant_code;
+            let block = [word0.to_le_bytes().as_slice(), &word1.to_le_bytes(), &body].concat();
+            let frame = wrap_frame(&layout, &[block]);
+
+            let cpu_frame = cpu::decode_frame(&assembled(&layout, &frame).frame()).unwrap();
+            decoder.clear();
+            decoder.push_packet(&frame).unwrap();
+            decoder
+                .decode_assembled_to_plane_textures(plane_views.each_ref())
+                .unwrap();
+
+            let actual = read_texture(context, &plane_textures[0]);
+            let expected = cpu_frame.planes[0].to_unorm8();
+            let diff = max_abs_diff(&expected, &actual);
+            assert!(
+                diff <= 1,
+                "{width}x{height} tex={expect_tex} planes={planes} align={align_blocks}: diff={diff}"
+            );
+        }
+    }
+
+    // Tiny 64x64 encoded frame exercises clamp-affected edge mirroring at L4 in
+    // both full-detail and LL-only paths.
+    let layout = FrameLayout::new(64, 64, ChromaSubsampling::Yuv420).unwrap();
+    let mut encoder = emberwave_core::encode::Encoder::new(
+        64,
+        64,
+        ChromaSubsampling::Yuv420,
+        emberwave_core::encode::Signalling::default(),
+    )
+    .unwrap();
+    let y: Vec<u8> = (0..64u32 * 64)
+        .map(|i| (((i % 64) * 4) ^ ((i / 64) * 3)) as u8)
+        .collect();
+    let chroma = vec![128u8; 32 * 32];
+    let frame = encoder.encode([&y, &chroma, &chroma], 200_000).unwrap();
+    let mut decoder = decoder_for(context, &layout);
+    let plane_textures = Component::ALL.map(|component| {
+        decoder
+            .create_plane_texture(component)
+            .expect("plane texture")
+    });
+    let plane_views = plane_textures
+        .each_ref()
+        .map(|texture| texture.create_view(&Default::default()));
+    let cpu_frame = cpu::decode_frame(&assembled(&layout, &frame).frame()).unwrap();
+    decoder.clear();
+    decoder.push_packet(&frame).unwrap();
+    decoder
+        .decode_assembled_to_plane_textures(plane_views.each_ref())
+        .unwrap();
+    for (component, texture) in Component::ALL.into_iter().zip(&plane_textures) {
+        let actual = read_texture(context, texture);
+        let expected = cpu_frame.planes[component.index()].to_unorm8();
+        let diff = max_abs_diff(&expected, &actual);
+        assert!(diff <= 2, "64x64 {component:?}: max_diff={diff}");
+    }
+}
+
+#[test]
+fn fast_8bit_texture_idwt_matches_cpu_and_switches_targets_cleanly() {
+    let context = gpu_or_return!();
+    let copy_only = wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_DST
+        | wgpu::TextureUsages::COPY_SRC;
+    let color = ColorParams::default();
+
+    for (width, height, chroma) in [
+        (192u32, 128u32, ChromaSubsampling::Yuv420),
+        (192u32, 128u32, ChromaSubsampling::Yuv444),
+        (131u32, 67u32, ChromaSubsampling::Yuv444),
+    ] {
+        let layout = FrameLayout::new(width, height, chroma).unwrap();
+        let mut encoder = emberwave_core::encode::Encoder::new(
+            width,
+            height,
+            chroma,
+            emberwave_core::encode::Signalling::default(),
+        )
+        .unwrap();
+        let y_a: Vec<u8> = (0..(width * height) as usize)
+            .map(|i| (((i as u32 % width) * 5) ^ ((i as u32 / width) * 3)) as u8)
+            .collect();
+        let (cw, ch) = layout.plane_size(Component::Cb);
+        let cb_a: Vec<u8> = (0..(cw * ch) as usize)
+            .map(|i| (100 + (i % 55)) as u8)
+            .collect();
+        let cr_a: Vec<u8> = (0..(cw * ch) as usize)
+            .map(|i| (140u8).saturating_sub((i % 50) as u8))
+            .collect();
+        let y_b: Vec<u8> = y_a.iter().map(|v| v.wrapping_add(19)).collect();
+        let frame_a = encoder.encode([&y_a, &cb_a, &cr_a], 200_000).unwrap();
+        let frame_b = encoder.encode([&y_b, &cb_a, &cr_a], 200_000).unwrap();
+        let coarsest = layout
+            .bands()
+            .find(|&(_, level, _, _)| level < DECOMPOSITION_LEVELS - 1)
+            .map_or(layout.block_count(), |(.., band)| band.first_block);
+        let packets_b = emberwave_core::encode::packets(&frame_b, 128);
+        let partial_b: Vec<&[u8]> = packets_b
+            .iter()
+            .enumerate()
+            .filter(|&(idx, pkt)| {
+                let detail = matches!(
+                    Header::parse(pkt),
+                    Ok(Header::Block(b)) if b.block_index >= coarsest
+                );
+                !detail || idx % 4 != 1
+            })
+            .map(|(_, pkt)| &**pkt)
+            .collect();
+
+        let r8_textures = Component::ALL.map(|c| plane_texture(context, &layout, c, copy_only));
+        let r8_views = r8_textures
+            .each_ref()
+            .map(|t| t.create_view(&Default::default()));
+        let mut decoder = decoder_for(context, &layout);
+        let tex_out = decoder
+            .create_texture(wgpu::TextureFormat::Bgra8Unorm)
+            .unwrap();
+        let tex_out_view = tex_out.create_view(&Default::default());
+
+        let check_r8 = |dec: &mut Decoder, packets: &[&[u8]], tag: &str| {
+            let mut asm = FrameAssembler::new(layout.clone());
+            dec.clear();
+            for pkt in packets {
+                asm.push_packet(pkt).unwrap();
+                dec.push_packet(pkt).unwrap();
+            }
+            let cpu_frame = cpu::decode_frame(&asm.frame()).unwrap();
+            dec.decode_assembled_to_plane_textures(r8_views.each_ref())
+                .unwrap();
+            for (c, texture) in r8_textures.iter().enumerate() {
+                let actual = read_texture(context, texture);
+                let expected = cpu_frame.planes[c].to_unorm8();
+                let diff = max_abs_diff(&expected, &actual);
+                assert!(
+                    diff <= 2,
+                    "{width}x{height} {chroma:?} {tag} c={c}: diff={diff}"
+                );
+            }
+        };
+
+        // Full -> repeated identical (cull skip) -> changed -> partial -> YUV -> R8 -> RGB -> Texture
+        check_r8(&mut decoder, &[frame_a.as_slice()], "r8_a_0");
+        check_r8(&mut decoder, &[frame_a.as_slice()], "r8_a_repeat");
+        check_r8(&mut decoder, &[frame_b.as_slice()], "r8_b");
+        check_r8(&mut decoder, &partial_b, "r8_partial");
+
+        let yuv_b = decoder.decode(&frame_b).unwrap();
+        let cpu_b = cpu::decode_frame(&assembled(&layout, &frame_b).frame()).unwrap();
+        for c in 0..3 {
+            assert!(
+                max_abs_diff(&cpu_b.planes[c].to_unorm8(), &yuv_b.planes[c].data) <= 1,
+                "{width}x{height} yuv c={c}"
+            );
+        }
+
+        // Switching back to packed fast target must redraw full tiles without skipping.
+        check_r8(&mut decoder, &[frame_b.as_slice()], "r8_after_yuv");
+
+        let rgb = decoder.decode_rgb(&frame_a, &color).unwrap();
+        let cpu_a = cpu::decode_frame(&assembled(&layout, &frame_a).frame()).unwrap();
+        let cpu_a_u8 = [
+            cpu_a.planes[0].to_unorm8(),
+            cpu_a.planes[1].to_unorm8(),
+            cpu_a.planes[2].to_unorm8(),
+        ];
+        let expected_rgb = yuv_to_rgb8(
+            [&cpu_a_u8[0], &cpu_a_u8[1], &cpu_a_u8[2]],
+            width,
+            height,
+            chroma,
+            &color,
+        )
+        .unwrap();
+        assert!(
+            max_abs_diff(&expected_rgb, &rgb.data) <= 4,
+            "{width}x{height} rgb"
+        );
+
+        decoder.clear();
+        decoder.push_packet(&frame_b).unwrap();
+        decoder
+            .submit_assembled_to_texture(&color, &tex_out_view)
+            .unwrap();
+        let bgra = read_texture(context, &tex_out);
+        let actual_tex: Vec<u8> = bgra
+            .chunks_exact(4)
+            .flat_map(|px| [px[2], px[1], px[0]])
+            .collect();
+        let cpu_b_u8 = [
+            cpu_b.planes[0].to_unorm8(),
+            cpu_b.planes[1].to_unorm8(),
+            cpu_b.planes[2].to_unorm8(),
+        ];
+        let expected_b_rgb = yuv_to_rgb8(
+            [&cpu_b_u8[0], &cpu_b_u8[1], &cpu_b_u8[2]],
+            width,
+            height,
+            chroma,
+            &color,
+        )
+        .unwrap();
+        assert!(
+            max_abs_diff(&expected_b_rgb, &actual_tex) <= 4,
+            "{width}x{height} texture"
         );
     }
 }

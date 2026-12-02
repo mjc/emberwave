@@ -10,27 +10,35 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::bitstream::consts::DECOMPOSITION_LEVELS;
-use crate::bitstream::packet::{DEFAULT_MINIMUM_PACKET_RATIO, DEFAULT_PRISTINE_BANDS};
+#[cfg(target_endian = "little")]
+use crate::bitstream::packet::DirectPayloadTarget;
+use crate::bitstream::packet::{
+    DEFAULT_MINIMUM_PACKET_RATIO, DEFAULT_PRISTINE_BANDS, PAYLOAD_PADDING_WORDS,
+};
 use crate::bitstream::{
     Band, ChromaSubsampling, Component, FrameAssembler, FrameLayout, SequenceHeader,
 };
 use crate::color::ColorParams;
 
 use super::context::{
-    AfterSubmit, ConcealPipeline, GpuContext, QueueTurns, SubmissionHooks, notice_loss, submit,
-    take_turn,
+    AfterSubmit, ConcealPipeline, GpuContext, QueueTurns, SubmissionHooks, TextureIdwtPipelines,
+    UncapturedError, notice_loss, submit, take_turn,
 };
+use super::cull::{self, PyramidCull, TileRegion};
 use super::error::GpuError;
-use super::layout::{BufferLayout, ConcealParams, DequantParams, TransformLevel, YuvParams};
-use super::pipelines::{DrawPipeline, Pipelines, Stage, with_error_scope};
-use super::resources::{
-    StageQueries, buffer, buffer_limit, check_size, entry, map_for_writing, read_back,
-    read_back_with, texture, uniform_buffer,
+use super::layout::{
+    BandAtlas, BufferLayout, CODED_FP16_LEVELS, ConcealParams, DequantParams, QuadDequantParams,
+    TEXTURE_FP16_LEVELS, TexLevelParams, TransformLevel, YuvParams, band_atlas, grid_for,
 };
-
-/// Zero words after the payload. The dequantiser may read a little past the
-/// end of the last block; this keeps those reads deterministic.
-const PAYLOAD_PADDING_WORDS: usize = 4;
+use super::pipelines::{
+    CoarseTextureStages, DrawPipeline, PackedTextureStages, Pipelines, QuadStages,
+    dequant_quads_tex_stages, with_error_scope,
+};
+use super::resources::{
+    ConcealTarget, DecoderUploads, DequantTarget, FrameUpload, PreparedUpload, QuadBind,
+    QuadConcealTarget, StageQueries, buffer, check_size, entry, read_back, read_back_with, texture,
+    uniform_buffer,
+};
 
 /// The payload buffer never shrinks below this many words.
 const MIN_PAYLOAD_WORDS: usize = 16 * 1024;
@@ -143,16 +151,165 @@ struct ColorResources {
 /// colour conversion, one pass each.
 const TIMED_STAGES: u32 = 3;
 
-/// Where the CPU writes a frame's block table and payload for the GPU to
-/// copy, in the decodes that wait for their frame (decision D34): kept from
-/// frame to frame, so that a frame goes into memory that is there already,
-/// where `Queue::write_buffer` allocates new memory for every frame and the
-/// first writes to it cost more than the copy.
-struct FrameUpload {
-    /// The block table, then, from the table's full size on, the payload.
-    buffer: wgpu::Buffer,
-    /// Whether `buffer` is mapped for writing.
-    mapped: bool,
+/// Quad bindings for an upload slot. `None` on the portable path.
+fn quad_bind<'a>(
+    stages: Option<&'a QuadStages>,
+    fast: Option<&'a FastTiles>,
+) -> Option<QuadBind<'a>> {
+    stages.zip(fast).map(|(stages, fast)| QuadBind {
+        stage: &stages.main,
+        params: &fast.dequant_params,
+        dirty_ballots: &fast.quad_dirty_ballots,
+        quads_f16: &fast.quads_f16,
+        quads_f32: &fast.quads_f32,
+        coded: fast
+            .texture
+            .as_ref()
+            .map(|images| (&images.coded_f16_view, &images.coded_f32_view)),
+    })
+}
+
+/// Quad buffers created with a fast decoder, before the upload slots bind them.
+struct QuadResources {
+    quads_f16: wgpu::Buffer,
+    quads_f32: wgpu::Buffer,
+    dirty_ballots: wgpu::Buffer,
+    dequant_params: wgpu::Buffer,
+}
+
+/// Split-precision coefficient atlases and lowpass images for the texture
+/// inverse: levels >= 3 stay in rgba32float, level 2 lifts in f32 and stores
+/// rgba16float into `lowpass_f16_l2`, and levels < 2 use rgba16float.
+struct BandImages {
+    coded_f16_view: wgpu::TextureView,
+    coded_f32_view: wgpu::TextureView,
+    lowpass_f16_view: wgpu::TextureView,
+    lowpass_f16_l2_view: wgpu::TextureView,
+    lowpass_f32_view: [wgpu::TextureView; 2],
+    dummy_sampled: wgpu::TextureView,
+    /// One uniform per level, coarse to fine, the same order as `idwt_stages`.
+    tex_params: Vec<wgpu::Buffer>,
+    _coded_f16: wgpu::Texture,
+    _coded_f32: wgpu::Texture,
+    _lowpass_f16: wgpu::Texture,
+    _lowpass_f16_l2: wgpu::Texture,
+    _lowpass_f32: [wgpu::Texture; 2],
+    _dummy_sampled: wgpu::Texture,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileUploadSource {
+    None,
+    Full,
+    Scratch(usize),
+    Direct(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameTileMode {
+    None,
+    Empty,
+    Full,
+    Sparse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileBindingKey {
+    SharedTileIds,
+    UmaSlot { slot_index: usize, generation: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FastTargetKind {
+    #[default]
+    None,
+    Packed,
+}
+
+const MAX_CACHED_PLANES: usize = 48;
+
+/// Buffers for the subgroup texture inverse transform that dispatches two
+/// workgroups per changed tile pair into `self.packed`. Even levels below the
+/// coarsest are stored in split-precision texture atlases; the pyramid stays
+/// scalar for the portable path and for `Read::Yuv`.
+struct FastTiles {
+    quads_f16: wgpu::Buffer,
+    quads_f32: wgpu::Buffer,
+    dequant_params: wgpu::Buffer,
+    tile_ids: wgpu::Buffer,
+    regions: Vec<TileRegion>,
+    l0_masked_region: TileRegion,
+    base_words_len: usize,
+    tile_capacity_words: usize,
+    full_counts: [u32; DECOMPOSITION_LEVELS],
+    counts: [u32; DECOMPOSITION_LEVELS],
+    full_l0_interior_count: u32,
+    full_l0_border_count: u32,
+    l0_full_count: u32,
+    l0_masked_count: u32,
+    l0_ll_count: u32,
+    full_words: Vec<u32>,
+    scratch_words: Vec<u32>,
+    masked_spans: Vec<cull::MaskedBandSpans>,
+    tile_upload: TileUploadSource,
+    frame_tile_mode: FrameTileMode,
+    tile_copies: Vec<(u64, u64, u64)>,
+    block_masks: Vec<u8>,
+    row_bufs: Vec<u8>,
+    /// The GPU `tile_ids` buffer holds [`full_words`]. A sparse frame clears it.
+    gpu_full: bool,
+    /// Per-UMA-slot `full_words` residency bitmask (indexed by slot index).
+    slot_full_mask: u8,
+    /// `UmaSlot::storage_generation` recorded when each slot bit was marked full.
+    slot_generations: [u64; super::resources::MAX_UPLOAD_RING_SLOTS],
+    /// Coefficient textures. Present when this decoder runs the subgroup schedule.
+    texture: Option<BandImages>,
+    cull: PyramidCull,
+    /// Bind groups for fast 8-bit `self.packed` decodes keyed by `tile_source`.
+    cached_packed: Vec<(TileBindingKey, Arc<PlaneFill>)>,
+    /// Output target kind of the most recent fast-tile frame; switching target
+    /// kinds forces a full redraw so stale tiles are not skipped.
+    last_target: FastTargetKind,
+    /// Per-block dirty ballot bitmask owned by `dequant_quads.wgsl`.
+    quad_dirty_ballots: wgpu::Buffer,
+    /// Per-block dirty bitset owned by `dequant_quads.wgsl` so switching
+    /// between `Read::Yuv` and fast targets keeps both pyramids consistent.
+    quad_dirty_mask: Vec<u64>,
+    quad_has_dirty: bool,
+}
+
+impl FastTiles {
+    fn pending_tile_bytes(&self) -> &[u8] {
+        match self.tile_upload {
+            TileUploadSource::None | TileUploadSource::Direct(_) => &[],
+            TileUploadSource::Full => bytemuck::cast_slice(&self.full_words),
+            TileUploadSource::Scratch(words) => bytemuck::cast_slice(&self.scratch_words[..words]),
+        }
+    }
+
+    fn is_slot_full(&self, slot_index: usize, generation: u64) -> bool {
+        slot_index < self.slot_generations.len()
+            && (self.slot_full_mask & (1u8 << slot_index)) != 0
+            && self.slot_generations[slot_index] == generation
+    }
+
+    fn mark_slot_full(&mut self, slot_index: usize, generation: u64) {
+        if slot_index < self.slot_generations.len() {
+            self.slot_full_mask |= 1u8 << slot_index;
+            self.slot_generations[slot_index] = generation;
+        }
+    }
+
+    fn clear_slot_full(&mut self, slot_index: usize) {
+        if slot_index < self.slot_generations.len() {
+            self.slot_full_mask &= !(1u8 << slot_index);
+        }
+    }
+}
+
+struct PreparedPlanes {
+    fill: Arc<PlaneFill>,
+    tile_source: TileBindingKey,
 }
 
 /// A dispatch of the inverse transform for one decomposition level.
@@ -170,10 +327,32 @@ struct IdwtStage {
 enum PlaneFill {
     /// Copies of the packed planes (decision D41).
     Copy,
-    /// Stores of the inverse transform's last levels (decision D52): a bind
-    /// group with the textures for each level that writes a plane, in the
-    /// order of `idwt_stages`, and none for the others.
-    Store(Vec<Option<wgpu::BindGroup>>),
+    /// Stores of the inverse transform's last levels (decision D52): the
+    /// pipeline and a bind group with the textures for each level that writes
+    /// a plane, in the order of `idwt_stages`, and none for the others.
+    Store {
+        pipeline: wgpu::ComputePipeline,
+        /// `idwt_plane_y_full` pipeline for YUV420 level-0 full-detail tile pairs.
+        plane_y_full_pipeline: Option<wgpu::ComputePipeline>,
+        /// `main_plane_y_ll` pipeline for YUV420 level-0 pure-LL tile pairs.
+        plane_y_ll_pipeline: Option<wgpu::ComputePipeline>,
+        /// `main_ll_out` pipeline for `rgba16float`-only levels (L2 and YUV444 L1).
+        ll_pipeline: Option<wgpu::ComputePipeline>,
+        /// Coarse-level (`decomposition >= 3`) pipeline writing `rgba32float`
+        /// lowpass quads in full f32 precision.
+        coarse_pipeline: Option<wgpu::ComputePipeline>,
+        /// Level-2 (`decomposition == 2`) pipeline keeping lifting in f32
+        /// while storing `rgba16float` lowpass quads into `lowpass_f16_l2`.
+        coarse_f16_pipeline: Option<wgpu::ComputePipeline>,
+        /// Level-1 mixed pipeline for YUV420 (writes Y lowpass and packed 8-bit
+        /// chroma planes in one pass).
+        mixed_pipeline: Option<wgpu::ComputePipeline>,
+        /// Dedicated level-0 masked bind group for `main_plane_y`, pointing at `l0_masked_region`.
+        plane_y_masked_bind_group: Option<wgpu::BindGroup>,
+        bind_groups: Box<[Option<wgpu::BindGroup>; DECOMPOSITION_LEVELS]>,
+        /// One workgroup per tile id, instead of the level's full grid.
+        fast_tiles: bool,
+    },
 }
 
 /// What a decode puts into textures besides its passes, which
@@ -184,7 +363,205 @@ enum Output {
     /// The RGB picture.
     Picture(Fill),
     /// The Y, Cb and Cr planes.
-    Planes(PlaneFill),
+    Planes(Arc<PlaneFill>),
+}
+
+fn output_uses_fast_tiles(output: &Output) -> bool {
+    matches!(
+        output,
+        Output::Planes(fill)
+            if matches!(
+                **fill,
+                PlaneFill::Store {
+                    fast_tiles: true,
+                    ..
+                }
+            )
+    )
+}
+
+fn rgba_array(
+    device: &wgpu::Device,
+    label: &str,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    layers: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    })
+}
+
+/// Zero `layers` of an rgba16float or rgba32float texture. `bytes_per_row`
+/// stays a multiple of 256. The queue turn that is already open submits the
+/// copies.
+fn zero_rgba_layers(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    bytes_per_texel: u32,
+    width: u32,
+    height: u32,
+    layers: u32,
+) {
+    let bytes_per_row =
+        (width * bytes_per_texel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let bytes = usize::try_from(u64::from(bytes_per_row) * u64::from(height))
+        .expect("rgba texture clear fits");
+    let zeros = vec![0u8; bytes];
+    let layout = wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(bytes_per_row),
+        rows_per_image: Some(height),
+    };
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    for layer in 0..layers {
+        let mut copy = texture.as_image_copy();
+        copy.origin.z = layer;
+        queue.write_texture(copy, &zeros, layout, size);
+    }
+}
+
+/// The split-precision coefficient atlases, lowpass images, and stand-in views
+/// for the texture inverse.
+fn allocate_band_images(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &FrameLayout,
+    atlas: &BandAtlas,
+) -> BandImages {
+    let f16 = wgpu::TextureFormat::Rgba16Float;
+    let f32 = wgpu::TextureFormat::Rgba32Float;
+    let coded_f16 = rgba_array(
+        device,
+        "idwt coded f16",
+        f16,
+        atlas.f16_width,
+        atlas.f16_height,
+        1,
+    );
+    let coded_f32 = rgba_array(
+        device,
+        "idwt coded f32",
+        f32,
+        atlas.f32_width,
+        atlas.f32_height,
+        1,
+    );
+    let lowpass_f16 = rgba_array(
+        device,
+        "idwt lowpass f16",
+        f16,
+        atlas.lowpass_f16_width,
+        atlas.lowpass_f16_height,
+        3,
+    );
+    let lowpass_f16_l2 = rgba_array(
+        device,
+        "idwt lowpass f16 l2",
+        f16,
+        atlas.lowpass_f16_l2_width,
+        atlas.lowpass_f16_l2_height,
+        3,
+    );
+    let lowpass_f32 = [0, 1].map(|_| {
+        rgba_array(
+            device,
+            "idwt lowpass f32",
+            f32,
+            atlas.lowpass_f32_width,
+            atlas.lowpass_f32_height,
+            3,
+        )
+    });
+    let dummy_sampled = rgba_array(device, "idwt dummy sampled", f32, 1, 1, 1);
+    zero_rgba_layers(queue, &coded_f16, 8, atlas.f16_width, atlas.f16_height, 1);
+    zero_rgba_layers(queue, &coded_f32, 16, atlas.f32_width, atlas.f32_height, 1);
+    zero_rgba_layers(
+        queue,
+        &lowpass_f16,
+        8,
+        atlas.lowpass_f16_width,
+        atlas.lowpass_f16_height,
+        3,
+    );
+    zero_rgba_layers(
+        queue,
+        &lowpass_f16_l2,
+        8,
+        atlas.lowpass_f16_l2_width,
+        atlas.lowpass_f16_l2_height,
+        3,
+    );
+    for texture in &lowpass_f32 {
+        zero_rgba_layers(
+            queue,
+            texture,
+            16,
+            atlas.lowpass_f32_width,
+            atlas.lowpass_f32_height,
+            3,
+        );
+    }
+    zero_rgba_layers(queue, &dummy_sampled, 16, 1, 1, 1);
+    let tex_params = (0..DECOMPOSITION_LEVELS)
+        .rev()
+        .map(|level| {
+            uniform_buffer(
+                device,
+                queue,
+                "idwt tex params",
+                &TexLevelParams::new(layout, atlas, level),
+            )
+        })
+        .collect();
+    BandImages {
+        coded_f16_view: array_view(&coded_f16),
+        coded_f32_view: array_view(&coded_f32),
+        lowpass_f16_view: array_view(&lowpass_f16),
+        lowpass_f16_l2_view: array_view(&lowpass_f16_l2),
+        lowpass_f32_view: lowpass_f32.each_ref().map(array_view),
+        dummy_sampled: array_view(&dummy_sampled),
+        tex_params,
+        _coded_f16: coded_f16,
+        _coded_f32: coded_f32,
+        _lowpass_f16: lowpass_f16,
+        _lowpass_f16_l2: lowpass_f16_l2,
+        _lowpass_f32: lowpass_f32,
+        _dummy_sampled: dummy_sampled,
+    }
+}
+
+struct PassOptions<'a> {
+    slot_index: usize,
+    rgb: bool,
+    conceal: bool,
+    queries: Option<&'a StageQueries>,
+    packed_fast: Option<&'a PlaneFill>,
 }
 
 /// Decodes PyroWave frames of one size and chroma format on the GPU.
@@ -205,28 +582,38 @@ pub struct Decoder {
     partial_share: f32,
     buffers: BufferLayout,
 
-    payload: wgpu::Buffer,
-    payload_capacity_words: usize,
-    block_offsets: wgpu::Buffer,
-    /// Made on the first decode that waits for its frame, and made again
-    /// when the payload buffer grows; `record_rgb`, which does not wait,
-    /// writes through the queue instead, as a browser has to. Never made
-    /// where `shared_uploads` is.
-    upload: Option<FrameUpload>,
-    /// Whether the decodes that wait for their frame write it straight into
-    /// `payload` and `block_offsets`, which the CPU can map then (decision
-    /// D53).
-    shared_uploads: bool,
+    uploads: DecoderUploads,
+    direct_uma_assembly: bool,
+    direct_slot: Option<usize>,
+    dirty_ballots: wgpu::Buffer,
+    block_band: Vec<u8>,
+    first_detail_block: u32,
+    dirty_mask: Vec<u64>,
+    next_dirty_mask: Vec<u64>,
+    has_dirty: bool,
+    pending_has_dirty: bool,
+    pending_dequant_quad: bool,
+    last_dequant_quad: bool,
+    work_scratch: Vec<u32>,
+    work_words: usize,
+    pending_decode_count: u32,
+    pending_clear_count: u32,
     pyramid: wgpu::Buffer,
+    ll_f16: Option<wgpu::Buffer>,
     packed: wgpu::Buffer,
     /// Made by the first decode that reads the planes back: a player never
     /// does, and the browser's never may.
     readback: Option<wgpu::Buffer>,
 
     pipelines: Arc<Pipelines>,
+    texture_idwt_pipelines: TextureIdwtPipelines,
+    native_f16: bool,
+    /// Subgroup texture inverse. Off when a transmitted band is odd, or subgroups are.
+    texture_idwt: bool,
+    /// Fast 16-bit dequantisation. `None` when this decoder has no fast path.
+    quad_dequant: Option<QuadStages>,
 
     dequant_params: wgpu::Buffer,
-    dequant_bind_group: wgpu::BindGroup,
     dequant_grid: (u32, u32),
 
     /// Whether frames drawn in part conceal the blocks of detail they lack
@@ -240,6 +627,8 @@ pub struct Decoder {
     conceal_written: bool,
 
     idwt_stages: Vec<IdwtStage>,
+    /// Present when this decoder runs the subgroup texture inverse transform.
+    fast: Option<FastTiles>,
 
     color: Option<ColorResources>,
     /// What draws the RGB picture into a texture, made by the first such
@@ -249,6 +638,7 @@ pub struct Decoder {
 
     /// Why the device was lost, once it has been (see [`GpuContext::lost`]).
     lost: Arc<Mutex<Option<String>>>,
+    uncaptured: Arc<UncapturedError>,
     /// The turns at the queue of a context on a queue of the caller's
     /// (decision D60).
     turns: Option<Arc<QueueTurns>>,
@@ -259,9 +649,12 @@ pub struct Decoder {
 /// last frame's detail where the picture is still.
 struct ConcealResources {
     last: wgpu::Buffer,
+    uniform: wgpu::Buffer,
     params: ConcealParams,
     pipeline: wgpu::ComputePipeline,
-    bind_group: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+    quad_pipeline: Option<wgpu::ComputePipeline>,
+    quad_layout: Option<wgpu::BindGroupLayout>,
 }
 
 /// The pipeline of `draw.wgsl` for one target format, and its bind group:
@@ -308,8 +701,8 @@ pub const TEXTURE_FORMATS: [wgpu::TextureFormat; 2] = [
     wgpu::TextureFormat::Bgra8Unorm,
 ];
 
-/// The format of the textures the decoder puts the planes into: one
-/// unsigned normalised 8-bit channel, which holds the samples of the stream
+/// The format of the textures the decoder puts the planes into: one unsigned
+/// normalised 8-bit channel, which holds the 8-bit samples of the stream
 /// exactly (decision D41).
 pub const PLANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
@@ -336,30 +729,94 @@ impl Decoder {
             .pipelines()
             .map_err(|error| context.explain(error))?;
 
+        let shader_f16 = context.supports_f16();
+        let native_f16 = context.supports_native_f16();
         check_size(&device, "the wavelet pyramid", buffers.pyramid_floats * 4)?;
+        if shader_f16 {
+            check_size(
+                &device,
+                "the f16 LL pyramid",
+                (buffers.ll_f16_elements * 2).max(4),
+            )?;
+        }
         check_size(&device, "the packed planes", buffers.packed_words * 4)?;
+        let atlas = if !shader_f16 && context.subgroup_quads() {
+            band_atlas(&layout, device.limits().max_texture_dimension_2d)
+        } else {
+            None
+        };
+        let texture_idwt = atlas.is_some();
+        let fast_tiles = texture_idwt;
+        let tile_plan = fast_tiles.then(|| {
+            super::cull::plan_tiles(
+                &layout,
+                u64::from(device.limits().min_storage_buffer_offset_alignment.max(256)),
+                false,
+            )
+        });
+        if let Some(plan) = &tile_plan {
+            check_size(
+                &device,
+                "the fp16 quads",
+                (buffers.quad_fp16_words * 4).max(16),
+            )?;
+            check_size(
+                &device,
+                "the f32 quads",
+                (buffers.quad_f32_floats * 4).max(16),
+            )?;
+            check_size(&device, "the tile lists", plan.words.len() as u64 * 4)?;
+        }
 
         // The parameters written below wait in a command buffer of the queue
         // until a submission. On a queue of the caller's they are written
         // during a turn and submitted at once, so that a decoder not yet
         // used holds none of its command buffers (decision D60).
         let turn = take_turn(context.turns.as_deref(), &device, &queue);
-        let made = with_error_scope(&device, || {
+        let quad_dequant = fast_tiles
+            .then(|| dequant_quads_tex_stages(&device))
+            .transpose()?;
+        let texture_idwt_pipelines = context.texture_idwt_pipelines();
+        if texture_idwt {
+            let _ = texture_idwt_pipelines.get_packed_texture(&device, native_f16)?;
+            let _ = texture_idwt_pipelines.get_texture_coarse(&device)?;
+        }
+        let tile_capacity_bytes = tile_plan
+            .as_ref()
+            .map_or(0, |plan| plan.words.len() as u64 * 4);
+        let made = with_error_scope(&device, || -> Result<Self, GpuError> {
             let storage = |label: &str, bytes: u64, usage| buffer(&device, label, bytes, usage);
 
-            let payload_capacity_words = MIN_PAYLOAD_WORDS;
-            let frame_usage = frame_buffer_usage(context.shares_uploads());
-            let payload = storage("payload", payload_capacity_words as u64 * 4, frame_usage);
-            let block_offsets = storage(
-                "block offsets",
-                u64::from(layout.block_count()) * 4,
-                frame_usage,
+            let block_count = layout.block_count();
+            let dirty_ballots = storage(
+                "dirty ballots",
+                u64::from(block_count) * 4,
+                wgpu::BufferUsages::STORAGE,
             );
+            let mut block_band = vec![0u8; block_count as usize];
+            let mut first_detail_block = block_count;
+            for (slot, (_, level, _, info)) in layout.bands().enumerate() {
+                if level < DECOMPOSITION_LEVELS - 1 && info.first_block < first_detail_block {
+                    first_detail_block = info.first_block;
+                }
+                let start = info.first_block as usize;
+                let end = start + info.block_count() as usize;
+                block_band[start..end].fill(slot as u8);
+            }
             let pyramid = storage(
                 "wavelet pyramid",
                 buffers.pyramid_floats * 4,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
             );
+            let ll_f16 = shader_f16.then(|| {
+                storage(
+                    "wavelet ll f16",
+                    (buffers.ll_f16_elements * 2).max(4),
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                )
+            });
             // COPY_DST lets a test fill the planes before a decode, to see
             // that the decode writes every word of them.
             let packed = storage(
@@ -373,31 +830,106 @@ impl Decoder {
             let dequant_grid = dequant_params_data.grid();
             let dequant_params =
                 uniform_buffer(&device, &queue, "dequant params", &dequant_params_data);
-            let dequant_bind_group = dequant_bind_group(
+            let quad_resources = fast_tiles.then(|| {
+                let fp16_bytes = (buffers.quad_fp16_words * 4).max(16);
+                let f32_bytes = (buffers.quad_f32_floats * 4).max(16);
+                let quads_f16 = storage(
+                    "quads f16",
+                    fp16_bytes,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                );
+                let quads_f32 = storage(
+                    "quads f32",
+                    f32_bytes,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                );
+                // Missing coefficients are zero. The pyramid is left as it is;
+                // these buffers are not.
+                queue.write_buffer(&quads_f16, 0, &vec![0u8; fp16_bytes as usize]);
+                queue.write_buffer(&quads_f32, 0, &vec![0u8; f32_bytes as usize]);
+                let quad_table = match &atlas {
+                    Some(atlas) => QuadDequantParams::with_atlas(&layout, &buffers, atlas),
+                    None => QuadDequantParams::new(&layout, &buffers),
+                };
+                let dequant_params =
+                    uniform_buffer(&device, &queue, "quad dequant params", &quad_table);
+                let dirty_ballots = storage(
+                    "quad dirty ballots",
+                    u64::from(block_count) * 4,
+                    wgpu::BufferUsages::STORAGE,
+                );
+                QuadResources {
+                    quads_f16,
+                    quads_f32,
+                    dirty_ballots,
+                    dequant_params,
+                }
+            });
+            let band_images = atlas
+                .as_ref()
+                .map(|atlas| allocate_band_images(&device, &queue, &layout, atlas));
+            let uploads = DecoderUploads::new(
                 &device,
-                &pipelines.dequant,
-                &payload,
-                &block_offsets,
-                &pyramid,
-                &dequant_params,
-            );
+                DequantTarget {
+                    stage: &pipelines.dequant,
+                    pyramid: &pyramid,
+                    params: &dequant_params,
+                    dirty_ballots: &dirty_ballots,
+                    quad: quad_dequant.as_ref().zip(quad_resources.as_ref()).map(
+                        |(stages, quads)| QuadBind {
+                            stage: &stages.main,
+                            params: &quads.dequant_params,
+                            dirty_ballots: &quads.dirty_ballots,
+                            quads_f16: &quads.quads_f16,
+                            quads_f32: &quads.quads_f32,
+                            coded: band_images
+                                .as_ref()
+                                .map(|images| (&images.coded_f16_view, &images.coded_f32_view)),
+                        },
+                    ),
+                },
+                u64::from(block_count) * 4,
+                (3 + 2 * u64::from(block_count)) * 4,
+                tile_capacity_bytes,
+                MIN_PAYLOAD_WORDS,
+                context.shares_uploads(),
+                context.cached_uma().cloned(),
+            )?;
 
             // Levels from the coarsest to the finest: each consumes the LL band
             // its predecessor wrote.
             let idwt_stages = (0..DECOMPOSITION_LEVELS)
                 .rev()
                 .map(|level| {
-                    let stage = TransformLevel::new(&layout, &buffers, level);
+                    let stage = if shader_f16 {
+                        TransformLevel::with_f16_lowpass(&layout, &buffers, level)
+                    } else {
+                        TransformLevel::new(&layout, &buffers, level)
+                    };
                     let params = uniform_buffer(&device, &queue, "idwt params", &stage.params);
-                    IdwtStage {
-                        bind_group: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    let bind_group = if let Some(ll_f16) = &ll_f16 {
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("idwt f16"),
+                            layout: &pipelines.idwt.layout,
+                            entries: &[
+                                entry(0, &pyramid),
+                                entry(1, &packed),
+                                entry(2, &params),
+                                entry(6, ll_f16),
+                            ],
+                        })
+                    } else {
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some("idwt"),
                             layout: &pipelines.idwt.layout,
                             entries: &[entry(0, &pyramid), entry(1, &packed), entry(2, &params)],
-                        }),
+                        })
+                    };
+                    IdwtStage {
+                        bind_group,
                         writes_plane: stage.params.comps.iter().any(|comp| comp.is_plane != 0),
                         params,
-                        grid: stage.grid(),
+                        grid: stage.grid_for_tile(64, 32),
                     }
                 })
                 .collect();
@@ -406,37 +938,135 @@ impl Decoder {
                 .supports_timestamps()
                 .then(|| StageQueries::new(&device, &queue, TIMED_STAGES));
 
-            Self {
+            let fast = tile_plan.map(|mut plan| {
+                let quads = quad_resources.expect("fast texture quad buffers");
+                let mut full_counts = [0u32; DECOMPOSITION_LEVELS];
+                for (index, count) in plan.counts.iter().copied().enumerate() {
+                    full_counts[index] = count;
+                }
+                let l0_full = full_counts[DECOMPOSITION_LEVELS - 1];
+                let base_words_len = plan
+                    .regions
+                    .last()
+                    .map_or(0, |r| ((r.offset + r.size) / 4) as usize);
+                let l0_masked_word_offset = (plan.l0_masked_region.offset / 4) as usize;
+                let (full_l0_interior_count, full_l0_border_count, full_words) =
+                    if texture_idwt && layout.chroma() == ChromaSubsampling::Yuv420 {
+                        let l0_y = plan
+                            .masked_spans
+                            .iter()
+                            .find(|span| span.level == 0 && span.component == 0)
+                            .expect("YUV420 L0 Y span");
+                        let part = cull::partition_all_active_l0_y(
+                            l0_y,
+                            &mut plan.words,
+                            l0_masked_word_offset,
+                        );
+                        let end = if part.masked > 0 {
+                            l0_masked_word_offset + part.masked as usize
+                        } else {
+                            base_words_len
+                        };
+                        (part.full, part.masked, plan.words[..end].to_vec())
+                    } else {
+                        (l0_full, 0, plan.words[..base_words_len].to_vec())
+                    };
+                let tile_ids = storage(
+                    "idwt tiles",
+                    plan.words.len() as u64 * 4,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                );
+                queue.write_buffer(&tile_ids, 0, bytemuck::cast_slice(&plan.words));
+                let tile_capacity_words = plan.words.len();
+                let scratch_words = plan.words;
+                let quad_dirty_mask = vec![0u64; (block_count as usize).div_ceil(64)];
+                FastTiles {
+                    quads_f16: quads.quads_f16,
+                    quads_f32: quads.quads_f32,
+                    dequant_params: quads.dequant_params,
+                    tile_ids,
+                    regions: plan.regions,
+                    l0_masked_region: plan.l0_masked_region,
+                    base_words_len,
+                    tile_capacity_words,
+                    full_counts,
+                    counts: full_counts,
+                    full_l0_interior_count,
+                    full_l0_border_count,
+                    l0_full_count: full_l0_interior_count,
+                    l0_masked_count: full_l0_border_count,
+                    l0_ll_count: 0,
+                    full_words,
+                    scratch_words,
+                    masked_spans: plan.masked_spans,
+                    tile_upload: TileUploadSource::None,
+                    frame_tile_mode: FrameTileMode::None,
+                    tile_copies: Vec::new(),
+                    block_masks: Vec::new(),
+                    row_bufs: Vec::new(),
+                    gpu_full: true,
+                    slot_full_mask: 0,
+                    slot_generations: [0; super::resources::MAX_UPLOAD_RING_SLOTS],
+                    texture: band_images,
+                    cull: PyramidCull::default(),
+                    cached_packed: Vec::new(),
+                    last_target: FastTargetKind::None,
+                    quad_dirty_ballots: quads.dirty_ballots,
+                    quad_dirty_mask,
+                    quad_has_dirty: false,
+                }
+            });
+
+            let direct_uma_assembly = uploads.uses_cached_uma() && context.direct_uma_assembly();
+            Ok(Self {
                 device: device.clone(),
                 queue: queue.clone(),
                 assembler: FrameAssembler::new(layout.clone()),
                 partial_share: DEFAULT_MINIMUM_PACKET_RATIO,
                 buffers: buffers.clone(),
-                payload,
-                payload_capacity_words,
-                block_offsets,
-                upload: None,
-                shared_uploads: context.shares_uploads(),
+                uploads,
+                direct_uma_assembly,
+                direct_slot: None,
+                dirty_ballots,
+                block_band,
+                first_detail_block,
+                dirty_mask: vec![0u64; (block_count as usize).div_ceil(64)],
+                next_dirty_mask: vec![0u64; (block_count as usize).div_ceil(64)],
+                has_dirty: false,
+                pending_has_dirty: false,
+                pending_dequant_quad: false,
+                last_dequant_quad: false,
+                work_scratch: vec![0u32; 3 + 2 * block_count as usize],
+                work_words: 0,
+                pending_decode_count: 0,
+                pending_clear_count: 0,
                 pyramid,
+                ll_f16,
                 packed,
                 readback: None,
                 pipelines: Arc::clone(&pipelines),
+                texture_idwt_pipelines,
+                native_f16,
+                texture_idwt,
+                quad_dequant,
                 dequant_params,
-                dequant_bind_group,
                 dequant_grid,
                 concealment: false,
                 conceal: None,
                 conceal_pipeline: context.conceal_pipeline(),
                 conceal_written: false,
                 idwt_stages,
+                fast,
                 color: None,
                 draw: None,
                 timestamps,
                 lost: context.lost_record(),
+                uncaptured: context.uncaptured_error(),
                 turns: context.turns.clone(),
                 context_id: context.id(),
-            }
+            })
         })
+        .and_then(|inner| inner)
         .map_err(|error| context.explain(error));
         // Ending, the turn submits the writes.
         drop(turn);
@@ -449,13 +1079,20 @@ impl Decoder {
         self.lost.lock().ok().and_then(|lost| lost.clone())
     }
 
-    /// An error if the device has been lost, so that nothing is decoded on it
-    /// and no stale result is returned.
+    /// An error if the device has been lost or recorded an uncaptured error,
+    /// so that nothing is decoded on it and no stale result is returned.
     fn check_device(&self) -> Result<(), GpuError> {
-        match self.lost() {
-            Some(reason) => Err(GpuError::DeviceLost(reason)),
-            None => Ok(()),
+        if let Some(reason) = self.lost() {
+            return Err(GpuError::DeviceLost(reason));
         }
+        if let Some(error) = self.uncaptured.take() {
+            notice_loss(&self.device, &self.lost);
+            if let Some(reason) = self.lost() {
+                return Err(GpuError::DeviceLost(reason));
+            }
+            return Err(GpuError::Device(error));
+        }
+        Ok(())
     }
 
     /// The block layout of the frames this decoder decodes.
@@ -470,7 +1107,7 @@ impl Decoder {
     /// decoded repeatedly.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn decode(&mut self, frame: &[u8]) -> Result<Frame, GpuError> {
-        self.assemble_complete(frame)?;
+        self.assemble_complete(frame, true)?;
         self.decode_assembled()
     }
 
@@ -478,7 +1115,7 @@ impl Decoder {
     /// it to RGB on the GPU.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn decode_rgb(&mut self, frame: &[u8], color: &ColorParams) -> Result<RgbFrame, GpuError> {
-        self.assemble_complete(frame)?;
+        self.assemble_complete(frame, true)?;
         self.decode_assembled_rgb(color)
     }
 
@@ -492,14 +1129,21 @@ impl Decoder {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn time_frame(&mut self, frame: &[u8], output: TimedOutput) -> Result<Timings, GpuError> {
         let start = Instant::now();
-        self.assemble_complete(frame)?;
+        self.assemble_complete(frame, true)?;
         let assembled = start.elapsed();
 
         let color = match output {
             TimedOutput::Yuv => None,
             TimedOutput::Rgb(color) => Some(color),
         };
-        self.run_gpu(color.as_ref(), Read::Nothing, true, assembled, &mut |_| {})
+        self.run_gpu(
+            color.as_ref(),
+            Read::Nothing,
+            None,
+            true,
+            assembled,
+            &mut |_| {},
+        )
     }
 
     /// Records the decode of one complete frame, and its conversion to RGB,
@@ -518,8 +1162,9 @@ impl Decoder {
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<(), GpuError> {
         self.check_device()?;
-        self.assemble_complete(frame)?;
-        self.record_assembled(Some(color), Read::Nothing, encoder)?;
+        self.assemble_complete(frame, false)?;
+        self.record_assembled(Some(color), Read::Nothing, None, encoder)?;
+        self.commit_dequant_dirty();
         self.assembler.mark_frame_decoded();
         Ok(())
     }
@@ -564,8 +1209,9 @@ impl Decoder {
     ) -> Result<(), GpuError> {
         self.check_device()?;
         self.check_target(target)?;
-        self.assemble_complete(frame)?;
-        self.record_assembled(Some(color), Read::Texture(target), encoder)?;
+        self.assemble_complete(frame, false)?;
+        self.record_assembled(Some(color), Read::Texture(target), None, encoder)?;
+        self.commit_dequant_dirty();
         self.assembler.mark_frame_decoded();
         Ok(())
     }
@@ -587,6 +1233,7 @@ impl Decoder {
         self.run_gpu(
             Some(color),
             Read::Texture(target),
+            None,
             false,
             Duration::ZERO,
             &mut |_| {},
@@ -610,7 +1257,7 @@ impl Decoder {
         target: &wgpu::TextureView,
     ) -> Result<(), GpuError> {
         self.check_target(target)?;
-        self.submit_assembled(Some(color), Read::Texture(target), None)
+        self.submit_assembled(Some(color), Read::Texture(target), None, None)
     }
 
     /// As [`submit_assembled_to_texture`](Self::submit_assembled_to_texture),
@@ -624,7 +1271,7 @@ impl Decoder {
         hooks: &mut dyn SubmissionHooks,
     ) -> Result<(), GpuError> {
         self.check_target(target)?;
-        self.submit_assembled(Some(color), Read::Texture(target), Some(hooks))
+        self.submit_assembled(Some(color), Read::Texture(target), None, Some(hooks))
     }
 
     /// A texture that [`record_rgb_to_texture`](Self::record_rgb_to_texture)
@@ -662,22 +1309,17 @@ impl Decoder {
     /// sizes ([`FrameLayout::plane_size`]), of one mip level and one layer, in
     /// [`PLANE_FORMAT`] and with the `COPY_DST` usage, such as those of
     /// [`create_plane_texture`](Self::create_plane_texture). An unsuitable
-    /// texture is [`GpuError::Texture`], before the frame is used. Only the
-    /// views' textures matter, except that where the decoder
-    /// [stores the planes](Self::stores_planes) and all three textures have
-    /// the `STORAGE_BINDING` usage, the inverse transform stores the planes
-    /// into the views, which must then allow that usage. Otherwise the planes
-    /// are copied into the textures.
+    /// texture fails with [`GpuError::Texture`], before the frame is used.
     pub fn record_to_plane_textures(
         &mut self,
         frame: &[u8],
         targets: [&wgpu::TextureView; 3],
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<(), GpuError> {
-        self.check_device()?;
-        self.check_plane_targets(targets)?;
-        self.assemble_complete(frame)?;
-        self.record_assembled(None, Read::Planes(targets), encoder)?;
+        let fill = self.prepare_plane_targets(targets)?;
+        self.assemble_complete(frame, false)?;
+        self.record_assembled(None, Read::Planes(targets), Some(fill), encoder)?;
+        self.commit_dequant_dirty();
         self.assembler.mark_frame_decoded();
         Ok(())
     }
@@ -694,10 +1336,11 @@ impl Decoder {
         &mut self,
         targets: [&wgpu::TextureView; 3],
     ) -> Result<(), GpuError> {
-        self.check_plane_targets(targets)?;
+        let fill = self.prepare_plane_targets(targets)?;
         self.run_gpu(
             None,
             Read::Planes(targets),
+            Some(fill),
             false,
             Duration::ZERO,
             &mut |_| {},
@@ -715,8 +1358,8 @@ impl Decoder {
         &mut self,
         targets: [&wgpu::TextureView; 3],
     ) -> Result<(), GpuError> {
-        self.check_plane_targets(targets)?;
-        self.submit_assembled(None, Read::Planes(targets), None)
+        let fill = self.prepare_plane_targets(targets)?;
+        self.submit_assembled(None, Read::Planes(targets), Some(fill), None)
     }
 
     /// As
@@ -728,8 +1371,8 @@ impl Decoder {
         targets: [&wgpu::TextureView; 3],
         hooks: &mut dyn SubmissionHooks,
     ) -> Result<(), GpuError> {
-        self.check_plane_targets(targets)?;
-        self.submit_assembled(None, Read::Planes(targets), Some(hooks))
+        let fill = self.prepare_plane_targets(targets)?;
+        self.submit_assembled(None, Read::Planes(targets), Some(fill), Some(hooks))
     }
 
     /// A texture that [`record_to_plane_textures`](Self::record_to_plane_textures)
@@ -802,7 +1445,99 @@ impl Decoder {
     /// Feeds one packet of the frame being received. See
     /// [`FrameAssembler::push_packet`].
     pub fn push_packet(&mut self, packet: &[u8]) -> Result<(), GpuError> {
+        #[cfg(target_endian = "little")]
+        if self.direct_uma_assembly {
+            return self.push_packet_direct(packet, true);
+        }
         Ok(self.assembler.push_packet(packet)?)
+    }
+
+    /// Feeds contiguous spans of record-framed packets of the frame being
+    /// received. See [`FrameAssembler::push_record_spans`].
+    pub fn push_record_spans(&mut self, spans: &[&[u8]]) -> Result<(), GpuError> {
+        #[cfg(target_endian = "little")]
+        if self.direct_uma_assembly {
+            return self.push_record_spans_direct(spans, true);
+        }
+        Ok(self.assembler.push_record_spans(spans)?)
+    }
+
+    #[cfg(target_endian = "little")]
+    fn acquire_direct_slot(&mut self, allow_ring: bool) -> Result<Option<(usize, bool)>, GpuError> {
+        if let Some(idx) = self.direct_slot {
+            return Ok(Some((idx, true)));
+        }
+        let table_cap = self.table_capacity_bytes();
+        let base_work_cap = self.dequant_work_capacity_bytes();
+        let tile_cap = self.tile_capacity_bytes();
+        let dequant = DequantTarget {
+            stage: &self.pipelines.dequant,
+            pyramid: &self.pyramid,
+            params: &self.dequant_params,
+            dirty_ballots: &self.dirty_ballots,
+            quad: quad_bind(self.quad_dequant.as_ref(), self.fast.as_ref()),
+        };
+        let Some(idx) = self.uploads.acquire_ready_cached_slot(
+            &self.device,
+            &self.queue,
+            self.turns.as_deref(),
+            dequant,
+            table_cap,
+            base_work_cap,
+            tile_cap,
+            MIN_PAYLOAD_WORDS,
+            allow_ring,
+            allow_ring,
+        )?
+        else {
+            return Ok(None);
+        };
+        let active = self.assembler.sequence().is_none();
+        Ok(Some((idx, active)))
+    }
+
+    #[cfg(target_endian = "little")]
+    fn push_packet_direct(&mut self, packet: &[u8], allow_ring: bool) -> Result<(), GpuError> {
+        let Some((slot_idx, mut active)) = self.acquire_direct_slot(allow_ring)? else {
+            return Ok(self.assembler.push_packet(packet)?);
+        };
+        let Some(words) = self.uploads.slot_payload_mut(slot_idx) else {
+            return Ok(self.assembler.push_packet(packet)?);
+        };
+        let usable = words.len().saturating_sub(PAYLOAD_PADDING_WORDS);
+        let result = self.assembler.push_packet_direct(
+            packet,
+            DirectPayloadTarget {
+                words: &mut words[..usable],
+                active: &mut active,
+            },
+        );
+        self.direct_slot = active.then_some(slot_idx);
+        Ok(result?)
+    }
+
+    #[cfg(target_endian = "little")]
+    fn push_record_spans_direct(
+        &mut self,
+        spans: &[&[u8]],
+        allow_ring: bool,
+    ) -> Result<(), GpuError> {
+        let Some((slot_idx, mut active)) = self.acquire_direct_slot(allow_ring)? else {
+            return Ok(self.assembler.push_record_spans(spans)?);
+        };
+        let Some(words) = self.uploads.slot_payload_mut(slot_idx) else {
+            return Ok(self.assembler.push_record_spans(spans)?);
+        };
+        let usable = words.len().saturating_sub(PAYLOAD_PADDING_WORDS);
+        let result = self.assembler.push_record_spans_direct(
+            spans,
+            DirectPayloadTarget {
+                words: &mut words[..usable],
+                active: &mut active,
+            },
+        );
+        self.direct_slot = active.then_some(slot_idx);
+        Ok(result?)
     }
 
     /// Whether the frame being received can be decoded: all its blocks
@@ -875,13 +1610,50 @@ impl Decoder {
     /// (decision D60), which other threads may be waiting for, as compiling
     /// needs no queue.
     fn compile_concealment(&self) -> Result<(), GpuError> {
-        if self.concealment
-            && self.conceal.is_none()
-            && self.assembler.received_blocks() < self.assembler.total_blocks()
-        {
-            self.conceal_pipeline.get(&self.device)?;
+        if self.concealment && self.assembler.received_blocks() < self.assembler.total_blocks() {
+            if self.conceal.is_none() {
+                self.conceal_pipeline.get(&self.device)?;
+            }
+            if self.fast.is_some()
+                && self
+                    .conceal
+                    .as_ref()
+                    .is_none_or(|conceal| conceal.quad_pipeline.is_none())
+            {
+                self.conceal_pipeline.get_quads_tex(&self.device)?;
+            }
         }
         Ok(())
+    }
+
+    /// Validates plane `targets` and prepares how planes are filled (compiling
+    /// any optional pipeline and building store bind groups) before assembling a
+    /// new frame or taking a turn at the queue (decision D60).
+    fn preview_tile_binding_key(&self) -> TileBindingKey {
+        if self.uploads.is_shared() {
+            let slot_index = self.direct_slot.unwrap_or(0);
+            TileBindingKey::UmaSlot {
+                slot_index,
+                generation: self.uploads.slot(slot_index).storage_generation,
+            }
+        } else {
+            TileBindingKey::SharedTileIds
+        }
+    }
+
+    fn prepare_plane_targets(
+        &mut self,
+        targets: [&wgpu::TextureView; 3],
+    ) -> Result<PreparedPlanes, GpuError> {
+        self.check_device()?;
+        self.check_plane_targets(targets)?;
+        let tile_source = self.preview_tile_binding_key();
+        let outcome = self.plane_fill_cached(targets, tile_source);
+        if outcome.is_err() {
+            notice_loss(&self.device, &self.lost);
+            self.check_device()?;
+        }
+        outcome.map(|fill| PreparedPlanes { fill, tile_source })
     }
 
     /// Whether the decode of the assembled frame conceals, and the
@@ -889,29 +1661,94 @@ impl Decoder {
     /// with concealment on. Makes what the concealment needs on its first
     /// use. Called in the decode's turn at the queue (decision D60), as it
     /// writes through the queue.
-    fn prepare_concealment(&mut self) -> Result<bool, GpuError> {
+    fn prepare_concealment(
+        &mut self,
+        slot_index: usize,
+        fast_dequant: bool,
+    ) -> Result<bool, GpuError> {
         let conceal =
             self.concealment && self.assembler.received_blocks() < self.assembler.total_blocks();
         if conceal && self.conceal.is_none() {
             self.conceal = Some(self.make_conceal()?);
         }
-        if conceal != self.conceal_written {
-            with_error_scope(&self.device, || {
-                self.queue.write_buffer(
-                    &self.dequant_params,
-                    DequantParams::CONCEAL_OFFSET,
-                    bytemuck::bytes_of(&u32::from(conceal)),
+        if conceal && fast_dequant {
+            let needs_quad = self
+                .conceal
+                .as_ref()
+                .is_some_and(|c| c.quad_pipeline.is_none());
+            if needs_quad {
+                let stage = self.conceal_pipeline.get_quads_tex(&self.device)?;
+                if let Some(resources) = &mut self.conceal {
+                    resources.quad_pipeline = Some(stage.pipeline.clone());
+                    resources.quad_layout = Some(stage.layout.clone());
+                }
+            }
+        }
+        if let Some(resources) = self.conceal.as_ref().filter(|_| conceal) {
+            if fast_dequant {
+                if let (Some(quad_layout), Some(fast)) =
+                    (resources.quad_layout.as_ref(), self.fast.as_ref())
+                {
+                    self.uploads.ensure_quad_conceal_bind_group(
+                        slot_index,
+                        &self.device,
+                        QuadConcealTarget {
+                            layout: quad_layout,
+                            pyramid: &self.pyramid,
+                            dequant_params: &fast.dequant_params,
+                            uniform: &resources.uniform,
+                            last: &resources.last,
+                            quads_f16: &fast.quads_f16,
+                            quads_f32: &fast.quads_f32,
+                            coded: fast
+                                .texture
+                                .as_ref()
+                                .map(|images| (&images.coded_f16_view, &images.coded_f32_view)),
+                        },
+                    );
+                }
+            } else {
+                self.uploads.ensure_conceal_bind_group(
+                    slot_index,
+                    &self.device,
+                    ConcealTarget {
+                        layout: &resources.layout,
+                        pyramid: &self.pyramid,
+                        dequant_params: &self.dequant_params,
+                        uniform: &resources.uniform,
+                        last: &resources.last,
+                    },
                 );
-            })?;
+            }
+        }
+        if conceal != self.conceal_written {
+            let word = u32::from(conceal);
+            self.queue.write_buffer(
+                &self.dequant_params,
+                DequantParams::CONCEAL_OFFSET,
+                bytemuck::bytes_of(&word),
+            );
+            if let Some(fast) = &self.fast {
+                self.queue.write_buffer(
+                    &fast.dequant_params,
+                    DequantParams::CONCEAL_OFFSET,
+                    bytemuck::bytes_of(&word),
+                );
+            }
             self.conceal_written = conceal;
         }
         Ok(conceal)
     }
 
-    /// The copy of the coarsest level, the parameters and the bind group of
-    /// the concealment, with the context's pipeline.
+    /// The copy of the coarsest level, the parameters and the bind group layout
+    /// of the concealment, with the context's pipeline.
     fn make_conceal(&self) -> Result<ConcealResources, GpuError> {
         let stage = self.conceal_pipeline.get(&self.device)?;
+        let quad_stage = if self.fast.is_some() {
+            Some(self.conceal_pipeline.get_quads_tex(&self.device)?)
+        } else {
+            None
+        };
         let params = ConcealParams::new(self.layout(), &self.buffers);
         let bytes = u64::from(params.coarse_floats()) * 4 * Component::ALL.len() as u64;
         with_error_scope(&self.device, || {
@@ -922,24 +1759,37 @@ impl Decoder {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
             let uniform = uniform_buffer(&self.device, &self.queue, "conceal params", &params);
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("conceal"),
-                layout: &stage.layout,
-                entries: &[
-                    entry(0, &self.block_offsets),
-                    entry(1, &self.pyramid),
-                    entry(2, &self.dequant_params),
-                    entry(3, &uniform),
-                    entry(4, &last),
-                ],
-            });
             ConcealResources {
                 last,
+                uniform,
                 params,
                 pipeline: stage.pipeline.clone(),
-                bind_group,
+                layout: stage.layout.clone(),
+                quad_pipeline: quad_stage.as_ref().map(|s| s.pipeline.clone()),
+                quad_layout: quad_stage.map(|s| s.layout.clone()),
             }
         })
+    }
+
+    /// Zeroes `self.pyramid` coarsest-level bands (or the full pyramid when
+    /// `quad_dequant` also keeps odd-sized detail bands scalar) on transitions
+    /// between scalar and quad/atlas dequantisation.
+    fn encode_clear_coarse_pyramid(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.texture_idwt {
+            encoder.clear_buffer(&self.pyramid, 0, None);
+            return;
+        }
+        let coarsest = DECOMPOSITION_LEVELS - 1;
+        let (width, height) = self.layout().level_size(coarsest);
+        let bytes = u64::from(width) * u64::from(height) * 4 * 4;
+        if bytes == 0 {
+            return;
+        }
+        for component in Component::ALL {
+            if let Some(offset) = self.buffers.band_offset(component, coarsest, Band::Ll) {
+                encoder.clear_buffer(&self.pyramid, u64::from(offset) * 4, Some(bytes));
+            }
+        }
     }
 
     /// Records the copy of the last decode's coarsest level, which the
@@ -962,9 +1812,13 @@ impl Decoder {
 
     /// Discards what was received, and forgets the order of the frames: the
     /// next packet starts a frame, whatever its sequence number. See
-    /// [`FrameAssembler::clear`].
+    /// [`FrameAssembler::clear`]. The next decode redraws every tile.
     pub fn clear(&mut self) {
         self.assembler.clear();
+        self.direct_slot = None;
+        if let Some(fast) = &mut self.fast {
+            fast.cull.forget();
+        }
     }
 
     /// The start of frame header of the frame being received, once it has
@@ -1015,9 +1869,16 @@ impl Decoder {
     pub fn decode_assembled_rgb(&mut self, color: &ColorParams) -> Result<RgbFrame, GpuError> {
         let (width, height) = (self.layout().width(), self.layout().height());
         let mut data = vec![0; width as usize * height as usize * 3];
-        self.run_gpu(Some(color), Read::Rgb, false, Duration::ZERO, &mut |rgba| {
-            rgba_to_rgb(rgba, &mut data);
-        })?;
+        self.run_gpu(
+            Some(color),
+            Read::Rgb,
+            None,
+            false,
+            Duration::ZERO,
+            &mut |rgba| {
+                rgba_to_rgb(rgba, &mut data);
+            },
+        )?;
         Ok(RgbFrame {
             width,
             height,
@@ -1039,13 +1900,20 @@ impl Decoder {
         mut row: impl FnMut(Component, u32, &[u8]),
     ) -> Result<(), GpuError> {
         let planes = self.packed_planes();
-        self.run_gpu(None, Read::Yuv, false, Duration::ZERO, &mut |packed| {
-            for (component, plane) in Component::ALL.into_iter().zip(&planes) {
-                for (index, samples) in plane.rows(packed).enumerate() {
-                    row(component, index as u32, samples);
+        self.run_gpu(
+            None,
+            Read::Yuv,
+            None,
+            false,
+            Duration::ZERO,
+            &mut |packed| {
+                for (component, plane) in Component::ALL.into_iter().zip(&planes) {
+                    for (index, samples) in plane.rows(packed).enumerate() {
+                        row(component, index as u32, samples);
+                    }
                 }
-            }
-        })?;
+            },
+        )?;
         Ok(())
     }
 
@@ -1060,19 +1928,37 @@ impl Decoder {
     ) -> Result<(), GpuError> {
         let width = self.layout().width() as usize;
         let mut line = vec![0; width * 3];
-        self.run_gpu(Some(color), Read::Rgb, false, Duration::ZERO, &mut |rgba| {
-            for (index, pixels) in rgba.chunks_exact(width * 4).enumerate() {
-                rgba_to_rgb(pixels, &mut line);
-                row(index as u32, &line);
-            }
-        })?;
+        self.run_gpu(
+            Some(color),
+            Read::Rgb,
+            None,
+            false,
+            Duration::ZERO,
+            &mut |rgba| {
+                for (index, pixels) in rgba.chunks_exact(width * 4).enumerate() {
+                    rgba_to_rgb(pixels, &mut line);
+                    row(index as u32, &line);
+                }
+            },
+        )?;
         Ok(())
     }
 
     /// Discards what was assembled and takes `frame` as a complete frame.
-    fn assemble_complete(&mut self, frame: &[u8]) -> Result<(), GpuError> {
+    fn assemble_complete(&mut self, frame: &[u8], use_direct: bool) -> Result<(), GpuError> {
         self.assembler.clear();
-        self.assembler.push_packet(frame)?;
+        self.direct_slot = None;
+        #[cfg(target_endian = "little")]
+        if use_direct && self.direct_uma_assembly {
+            self.push_packet_direct(frame, false)?;
+        } else {
+            self.assembler.push_packet(frame)?;
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let _ = use_direct;
+            self.assembler.push_packet(frame)?;
+        }
         if self.assembler.is_ready(false) {
             Ok(())
         } else {
@@ -1094,17 +1980,19 @@ impl Decoder {
         &mut self,
         color: Option<&ColorParams>,
         read: Read<'_>,
+        prepared_planes: Option<PreparedPlanes>,
         timed: bool,
         assembled_in: Duration,
         consume: &mut dyn FnMut(&[u8]),
     ) -> Result<Timings, GpuError> {
         self.check_device()?;
-        let outcome = self.run_gpu_on_device(color, read, timed, assembled_in, consume);
+        let outcome =
+            self.run_gpu_on_device(color, read, prepared_planes, timed, assembled_in, consume);
         // The device can be lost while the frame is on it, and wgpu tells
         // during the wait, or for a destroyed device when it is next polled.
         // Whatever failed then is the loss, and whatever came back is not to
         // be trusted.
-        if outcome.is_err() {
+        if outcome.is_err() || self.uncaptured.has_error() {
             notice_loss(&self.device, &self.lost);
         }
         self.check_device()?;
@@ -1117,21 +2005,34 @@ impl Decoder {
         &mut self,
         color: Option<&ColorParams>,
         read: Read<'_>,
+        prepared_planes: Option<PreparedPlanes>,
         timed: bool,
         assembled_in: Duration,
         consume: &mut dyn FnMut(&[u8]),
     ) -> Result<Timings, GpuError> {
         let prepare_start = Instant::now();
-        self.ensure_payload_capacity()?;
         self.compile_concealment()?;
-        let (table_bytes, payload_bytes) = self.upload_mapped()?;
+        let conceal = self.will_conceal();
+        let turns = self.turns.clone();
+        let prepared_fill_ref = prepared_planes.as_ref().map(|p| &*p.fill);
+        let target_kind = self.fast_target_kind(read, prepared_fill_ref);
+        let use_quad = target_kind != FastTargetKind::None;
+        self.prepare_dequant_work(use_quad, conceal, true);
+        self.prepare_fast_tiles(target_kind, conceal, true);
+        let prepared = self.upload_mapped(false, conceal)?;
         // The decode makes command buffers from here to its submission, and
         // takes its turn at them (decision D60); the upload above waits for
-        // the GPU to map its buffer, so it comes first.
-        let turns = self.turns.clone();
+        // the GPU only if an earlier frame is still in flight.
         let mut recording = take_turn(turns.as_deref(), &self.device, &self.queue);
-        let output = self.prepare_output(color, read)?;
-        let conceal = self.prepare_concealment()?;
+        let slot_index = prepared.slot_index;
+        let tile_source = self.tile_binding_key_for_upload(Some(prepared));
+        let output = self.prepare_output(color, read, prepared_planes, tile_source)?;
+        let packed_fast = if target_kind == FastTargetKind::Packed {
+            Some(self.packed_fill_cached(tile_source)?)
+        } else {
+            None
+        };
+        let conceal = self.prepare_concealment(slot_index, use_quad)?;
         let prepare = assembled_in + prepare_start.elapsed();
 
         self.make_readback(read)?;
@@ -1151,40 +2052,41 @@ impl Decoder {
 
         let queries = self.timestamps.as_ref().filter(|_| timed);
         let gpu_start = Instant::now();
-        with_error_scope(&self.device, || {
+        let encode_and_submit = || {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("decode"),
                 });
 
-            if let Some(upload) = &self.upload {
-                let payload_start = self.table_capacity_bytes();
-                encoder.copy_buffer_to_buffer(
-                    &upload.buffer,
-                    0,
-                    &self.block_offsets,
-                    0,
-                    table_bytes,
-                );
-                encoder.copy_buffer_to_buffer(
-                    &upload.buffer,
-                    payload_start,
-                    &self.payload,
-                    0,
-                    payload_bytes,
-                );
-            }
-            self.encode_passes(&mut encoder, color.is_some(), conceal, queries, &output);
+            self.encode_staging_copies(&mut encoder, prepared);
+            self.encode_passes(
+                &mut encoder,
+                PassOptions {
+                    slot_index,
+                    rgb: color.is_some(),
+                    conceal,
+                    queries,
+                    packed_fast: packed_fast.as_deref(),
+                },
+                &output,
+            );
             self.encode_output(&mut encoder, read, &output);
             if let Some((source, target, bytes)) = copy_back {
                 encoder.copy_buffer_to_buffer(source, 0, target, 0, bytes);
             }
-            submit(&self.queue, turns.as_deref(), [encoder.finish()]);
-        })?;
+            submit(&self.queue, turns.as_deref(), [encoder.finish()])
+        };
+        let submission = if matches!(output, Output::Picture(Fill::Draw)) {
+            with_error_scope(&self.device, encode_and_submit)?
+        } else {
+            encode_and_submit()
+        };
         recording.submitted();
+        self.direct_slot = None;
+        self.uploads
+            .begin_remap(prepared.slot_index, prepared.remap_table, submission);
         drop(recording);
-
         // The wait for the frame polls the device, which records a loss. A
         // device lost by then ran the frame in part or not at all, and its
         // bytes are not the picture: run_gpu reports the loss instead.
@@ -1194,19 +2096,27 @@ impl Decoder {
                 consume(bytes);
             }
         };
-        match copy_back {
-            Some((_, target, bytes)) => read_back_with(&self.device, target, bytes, &mut deliver)?,
-            None => {
-                self.device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .map_err(|error| GpuError::Readback(error.to_string()))?;
-            }
-        }
+        let readback_result = match copy_back {
+            Some((_, target, bytes)) => read_back_with(&self.device, target, bytes, &mut deliver),
+            None => self
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map(drop)
+                .map_err(|error| GpuError::Readback(error.to_string())),
+        };
+        // The dequant pass was submitted; keep host dirty tracking aligned with
+        // GPU `dirty_ballots` even if readback or the row closure failed.
+        self.commit_dequant_dirty();
+        readback_result?;
         let gpu_wall = gpu_start.elapsed();
 
-        let stages = match queries {
-            Some(q) => self.read_stage_timings(q, color.is_some())?,
-            None => None,
+        let stages = if timed {
+            match &self.timestamps {
+                Some(q) => self.read_stage_timings(q, color.is_some())?,
+                None => None,
+            }
+        } else {
+            None
         };
 
         self.assembler.mark_frame_decoded();
@@ -1215,6 +2125,16 @@ impl Decoder {
             gpu_wall,
             stages,
         })
+    }
+
+    fn tile_binding_key_for_upload(&self, prepared: Option<PreparedUpload>) -> TileBindingKey {
+        match prepared {
+            Some(prepared) if self.uploads.is_shared() => TileBindingKey::UmaSlot {
+                slot_index: prepared.slot_index,
+                generation: self.uploads.slot(prepared.slot_index).storage_generation,
+            },
+            _ => TileBindingKey::SharedTileIds,
+        }
     }
 
     /// Makes ready what a decode with `color` and `read` needs besides its
@@ -1226,10 +2146,15 @@ impl Decoder {
         &mut self,
         color: Option<&ColorParams>,
         read: Read<'_>,
+        prepared_planes: Option<PreparedPlanes>,
+        tile_source: TileBindingKey,
     ) -> Result<Output, GpuError> {
         let output = match read {
             Read::Texture(target) => Output::Picture(Fill::of(target.texture())),
-            Read::Planes(targets) => Output::Planes(self.plane_fill(targets)),
+            Read::Planes(targets) => Output::Planes(match prepared_planes {
+                Some(prepared) if prepared.tile_source == tile_source => prepared.fill,
+                _ => self.plane_fill_cached(targets, tile_source)?,
+            }),
             Read::Nothing | Read::Yuv | Read::Rgb => Output::None,
         };
         if let Some(color) = color {
@@ -1243,46 +2168,711 @@ impl Decoder {
     }
 
     /// How the planes get into `targets`: stored by the inverse transform
-    /// where this decoder can store them and every texture allows it, the
-    /// `STORAGE_BINDING` usage, and copied otherwise (decisions D41, D52).
-    /// A view that does not allow stores, which its texture's usage cannot
-    /// tell, fails the bind groups and takes the copy, which the checks of
-    /// the targets made sure of.
-    fn plane_fill(&self, targets: [&wgpu::TextureView; 3]) -> PlaneFill {
+    /// where this decoder can store them and every texture and view allows
+    /// `STORAGE_BINDING`, and copied otherwise (decisions D41, D52).
+    fn plane_fill(&self, targets: [&wgpu::TextureView; 3]) -> Result<PlaneFill, GpuError> {
         let Some(stage) = &self.pipelines.idwt_planes else {
-            return PlaneFill::Copy;
+            return Ok(PlaneFill::Copy);
         };
         let storage = wgpu::TextureUsages::STORAGE_BINDING;
         if !targets
             .iter()
             .all(|target| target.texture().usage().contains(storage))
         {
-            return PlaneFill::Copy;
+            return Ok(PlaneFill::Copy);
         }
         let [y, cb, cr] = targets;
-        let stores = with_error_scope(&self.device, || {
-            let bind_groups = self
-                .idwt_stages
-                .iter()
-                .map(|level| {
+        Ok(with_error_scope(&self.device, || {
+            let bind_groups: Box<[Option<wgpu::BindGroup>; DECOMPOSITION_LEVELS]> =
+                Box::new(std::array::from_fn(|index| {
+                    let level = &self.idwt_stages[index];
                     level.writes_plane.then(|| {
-                        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("idwt planes"),
-                            layout: &stage.layout,
-                            entries: &[
-                                entry(0, &self.pyramid),
-                                entry(2, &level.params),
-                                texture(3, y),
-                                texture(4, cb),
-                                texture(5, cr),
-                            ],
-                        })
+                        if let Some(ll_f16) = &self.ll_f16 {
+                            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("idwt planes"),
+                                layout: &stage.layout,
+                                entries: &[
+                                    entry(0, &self.pyramid),
+                                    entry(2, &level.params),
+                                    texture(3, y),
+                                    texture(4, cb),
+                                    texture(5, cr),
+                                    entry(6, ll_f16),
+                                ],
+                            })
+                        } else {
+                            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("idwt planes"),
+                                layout: &stage.layout,
+                                entries: &[
+                                    entry(0, &self.pyramid),
+                                    entry(2, &level.params),
+                                    texture(3, y),
+                                    texture(4, cb),
+                                    texture(5, cr),
+                                ],
+                            })
+                        }
                     })
+                }));
+            PlaneFill::Store {
+                pipeline: stage.pipeline.clone(),
+                plane_y_full_pipeline: None,
+                plane_y_ll_pipeline: None,
+                ll_pipeline: None,
+                coarse_pipeline: None,
+                coarse_f16_pipeline: None,
+                mixed_pipeline: None,
+                plane_y_masked_bind_group: None,
+                bind_groups,
+                fast_tiles: false,
+            }
+        })
+        .unwrap_or(PlaneFill::Copy))
+    }
+
+    fn plane_fill_cached(
+        &mut self,
+        targets: [&wgpu::TextureView; 3],
+        _tile_source: TileBindingKey,
+    ) -> Result<Arc<PlaneFill>, GpuError> {
+        Ok(Arc::new(self.plane_fill(targets)?))
+    }
+
+    /// Cached fast 8-bit `self.packed` texture-inverse bind groups keyed by
+    /// `tile_source`.
+    fn packed_fill_cached(
+        &mut self,
+        tile_source: TileBindingKey,
+    ) -> Result<Arc<PlaneFill>, GpuError> {
+        if let Some((_, fill)) = self.fast.as_ref().and_then(|fast| {
+            fast.cached_packed
+                .iter()
+                .find(|(key, _)| *key == tile_source)
+        }) {
+            return Ok(Arc::clone(fill));
+        }
+        let packed_stages = self
+            .texture_idwt_pipelines
+            .get_packed_texture(&self.device, self.native_f16)?;
+        let coarse_stages = self
+            .texture_idwt_pipelines
+            .get_texture_coarse(&self.device)?;
+        let yuv420_plane_y = self.assembler.layout().chroma() == ChromaSubsampling::Yuv420;
+        let fill = Arc::new(self.bind_packed_texture(
+            &packed_stages,
+            &coarse_stages,
+            yuv420_plane_y,
+            tile_source,
+        )?);
+        if let Some(fast) = &mut self.fast {
+            if let TileBindingKey::UmaSlot {
+                slot_index,
+                generation,
+            } = tile_source
+            {
+                fast.cached_packed.retain(|(key, _)| {
+                    !matches!(
+                        *key,
+                        TileBindingKey::UmaSlot {
+                            slot_index: s,
+                            generation: g,
+                        } if s == slot_index && g != generation
+                    )
+                });
+            }
+            if fast.cached_packed.len() >= MAX_CACHED_PLANES {
+                fast.cached_packed.remove(0);
+            }
+            fast.cached_packed.push((tile_source, Arc::clone(&fill)));
+        }
+        Ok(fill)
+    }
+
+    fn bind_packed_texture(
+        &self,
+        stages: &PackedTextureStages,
+        coarse_stages: &CoarseTextureStages,
+        yuv420_plane_y: bool,
+        tile_source: TileBindingKey,
+    ) -> Result<PlaneFill, GpuError> {
+        let fast = self.fast.as_ref().expect("fast tiles");
+        let images = fast.texture.as_ref().expect("texture idwt images");
+        let (tile_buffer, tile_base_offset) = match tile_source {
+            TileBindingKey::SharedTileIds => (&fast.tile_ids, 0),
+            TileBindingKey::UmaSlot { slot_index, .. } => {
+                let slot = self.uploads.slot(slot_index);
+                (slot.storage_buffer(), slot.tiles_offset)
+            }
+        };
+        let active_plane_stage = if yuv420_plane_y {
+            &stages.plane_y
+        } else {
+            &stages.plane_packed
+        };
+        with_error_scope(&self.device, || {
+            let bind_groups = Box::new(std::array::from_fn(|index| {
+                let level = &self.idwt_stages[index];
+                let region = &fast.regions[index];
+                let decomposition = DECOMPOSITION_LEVELS - 1 - index;
+                let tile_binding = wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: tile_buffer,
+                        offset: tile_base_offset + region.offset,
+                        size: std::num::NonZeroU64::new(region.size),
+                    }),
+                };
+                if decomposition >= TEXTURE_FP16_LEVELS {
+                    let ll_in = if index == 0 {
+                        &images.dummy_sampled
+                    } else {
+                        &images.lowpass_f32_view[(index - 1) % 2]
+                    };
+                    let (ll_out, stage_layout, label) = if decomposition == TEXTURE_FP16_LEVELS {
+                        (
+                            &images.lowpass_f16_l2_view,
+                            &coarse_stages.f16_out.layout,
+                            "idwt packed texture f32 to f16",
+                        )
+                    } else {
+                        (
+                            &images.lowpass_f32_view[index % 2],
+                            &coarse_stages.f32_out.layout,
+                            "idwt packed texture f32",
+                        )
+                    };
+                    let coded = if decomposition < CODED_FP16_LEVELS {
+                        &images.coded_f16_view
+                    } else {
+                        &images.coded_f32_view
+                    };
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(label),
+                        layout: stage_layout,
+                        entries: &[
+                            entry(2, &level.params),
+                            tile_binding,
+                            texture(10, coded),
+                            texture(11, ll_in),
+                            texture(12, ll_out),
+                            entry(13, &images.tex_params[index]),
+                        ],
+                    }))
+                } else if decomposition == 0 {
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("idwt packed texture plane"),
+                        layout: &active_plane_stage.layout,
+                        entries: &[
+                            entry(1, &self.packed),
+                            entry(2, &level.params),
+                            tile_binding,
+                            texture(10, &images.coded_f16_view),
+                            texture(11, &images.lowpass_f16_view),
+                            entry(13, &images.tex_params[index]),
+                        ],
+                    }))
+                } else if level.writes_plane {
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("idwt packed texture mixed"),
+                        layout: &stages.mixed.layout,
+                        entries: &[
+                            entry(1, &self.packed),
+                            entry(2, &level.params),
+                            tile_binding,
+                            texture(10, &images.coded_f16_view),
+                            texture(11, &images.lowpass_f16_l2_view),
+                            texture(12, &images.lowpass_f16_view),
+                            entry(13, &images.tex_params[index]),
+                        ],
+                    }))
+                } else {
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("idwt packed texture ll"),
+                        layout: &stages.ll_out.layout,
+                        entries: &[
+                            entry(2, &level.params),
+                            tile_binding,
+                            texture(10, &images.coded_f16_view),
+                            texture(11, &images.lowpass_f16_l2_view),
+                            texture(12, &images.lowpass_f16_view),
+                            entry(13, &images.tex_params[index]),
+                        ],
+                    }))
+                }
+            }));
+            let plane_y_masked_bind_group = yuv420_plane_y.then(|| {
+                let l0_index = DECOMPOSITION_LEVELS - 1;
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("idwt packed texture plane y masked"),
+                    layout: &active_plane_stage.layout,
+                    entries: &[
+                        entry(1, &self.packed),
+                        entry(2, &self.idwt_stages[l0_index].params),
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: tile_buffer,
+                                offset: tile_base_offset + fast.l0_masked_region.offset,
+                                size: std::num::NonZeroU64::new(fast.l0_masked_region.size),
+                            }),
+                        },
+                        texture(10, &images.coded_f16_view),
+                        texture(11, &images.lowpass_f16_view),
+                        entry(13, &images.tex_params[l0_index]),
+                    ],
                 })
-                .collect();
-            PlaneFill::Store(bind_groups)
-        });
-        stores.unwrap_or(PlaneFill::Copy)
+            });
+            PlaneFill::Store {
+                pipeline: active_plane_stage.pipeline.clone(),
+                plane_y_full_pipeline: yuv420_plane_y.then(|| stages.plane_y_full.pipeline.clone()),
+                plane_y_ll_pipeline: yuv420_plane_y.then(|| stages.plane_y_ll.pipeline.clone()),
+                ll_pipeline: Some(stages.ll_out.pipeline.clone()),
+                coarse_pipeline: Some(coarse_stages.f32_out.pipeline.clone()),
+                coarse_f16_pipeline: Some(coarse_stages.f16_out.pipeline.clone()),
+                mixed_pipeline: Some(stages.mixed.pipeline.clone()),
+                plane_y_masked_bind_group,
+                bind_groups,
+                fast_tiles: true,
+            }
+        })
+    }
+
+    fn fast_target_kind(
+        &self,
+        read: Read<'_>,
+        prepared_planes: Option<&PlaneFill>,
+    ) -> FastTargetKind {
+        let Some(_) = self.fast else {
+            return FastTargetKind::None;
+        };
+        match read {
+            Read::Yuv => FastTargetKind::None,
+            Read::Planes(targets) => match prepared_planes {
+                Some(PlaneFill::Store {
+                    fast_tiles: false, ..
+                }) => FastTargetKind::None,
+                Some(
+                    PlaneFill::Store {
+                        fast_tiles: true, ..
+                    }
+                    | PlaneFill::Copy,
+                ) => {
+                    if self.texture_idwt {
+                        FastTargetKind::Packed
+                    } else {
+                        FastTargetKind::None
+                    }
+                }
+                None => {
+                    let stores_r8 = self.pipelines.idwt_planes.is_some()
+                        && targets.iter().all(|t| {
+                            t.texture()
+                                .usage()
+                                .contains(wgpu::TextureUsages::STORAGE_BINDING)
+                        });
+                    if !stores_r8 && self.texture_idwt {
+                        FastTargetKind::Packed
+                    } else {
+                        FastTargetKind::None
+                    }
+                }
+            },
+            Read::Nothing | Read::Rgb | Read::Texture(_) => {
+                if self.texture_idwt {
+                    FastTargetKind::Packed
+                } else {
+                    FastTargetKind::None
+                }
+            }
+        }
+    }
+
+    /// Rewrites the tile lists the fast inverse transform dispatches and stages
+    /// the slice to copy onto `fast.tile_ids` during command encoding.
+    ///
+    /// A repeated payload keeps the tile it already painted. A concealed frame
+    /// redraws every tile with all bands active; a full un-concealed frame
+    /// masks out absent detail bands per tile in a single buffer write.
+    fn prepare_fast_tiles(
+        &mut self,
+        target_kind: FastTargetKind,
+        conceal: bool,
+        write_direct: bool,
+    ) {
+        let texture_idwt = self.texture_idwt;
+        let is_shared = self.uploads.is_shared();
+        let direct_slot = write_direct.then_some(self.direct_slot).flatten();
+        let direct_slot_gen = direct_slot.map(|idx| self.uploads.slot(idx).storage_generation);
+        let Some(fast) = self.fast.as_mut() else {
+            return;
+        };
+        if fast.last_target != target_kind {
+            fast.cull.forget();
+            fast.last_target = target_kind;
+        }
+        fast.tile_upload = TileUploadSource::None;
+        fast.frame_tile_mode = FrameTileMode::None;
+        fast.tile_copies.clear();
+        if target_kind == FastTargetKind::None {
+            return;
+        }
+        let layout = self.assembler.layout();
+        let all_blocks_present = self.assembler.received_blocks() == layout.block_count();
+        let split_l0_y = texture_idwt && layout.chroma() == ChromaSubsampling::Yuv420;
+        let change = {
+            let frame = if let Some(slot_idx) = direct_slot {
+                let words = self
+                    .uploads
+                    .slot_payload_words(slot_idx, self.assembler.payload_len())
+                    .expect("direct UMA slot payload aligned");
+                self.assembler.frame_with_payload(words)
+            } else {
+                self.assembler.frame()
+            };
+            let mut change = fast.cull.observe_frame(
+                layout.block_count(),
+                frame.block_offsets(),
+                frame.payload(),
+            );
+            if conceal {
+                change.force_full = true;
+                fast.cull.forget();
+            }
+            change
+        };
+        let mut direct_tiles =
+            direct_slot.and_then(|slot_idx| self.uploads.slot_tiles_mut(slot_idx));
+        let l0_full = fast.full_counts[DECOMPOSITION_LEVELS - 1];
+        if conceal || (change.force_full && all_blocks_present) {
+            fast.counts = fast.full_counts;
+            fast.l0_full_count = fast.full_l0_interior_count;
+            fast.l0_masked_count = fast.full_l0_border_count;
+            fast.l0_ll_count = 0;
+            fast.frame_tile_mode = FrameTileMode::Full;
+            let push_full_copies = |tile_copies: &mut Vec<(u64, u64, u64)>,
+                                    base_words_len: usize,
+                                    l0_masked_offset: u64,
+                                    full_l0_border_count: u32| {
+                if base_words_len > 0 {
+                    tile_copies.push((0, 0, base_words_len as u64 * 4));
+                }
+                if full_l0_border_count > 0 {
+                    tile_copies.push((
+                        l0_masked_offset,
+                        l0_masked_offset,
+                        u64::from(full_l0_border_count) * 4,
+                    ));
+                }
+            };
+            if let (Some(slot_idx), Some(slot_gen)) = (direct_slot, direct_slot_gen) {
+                if !fast.is_slot_full(slot_idx, slot_gen) {
+                    match direct_tiles.as_deref_mut() {
+                        Some(dst) if dst.len() >= fast.full_words.len() => {
+                            dst[..fast.full_words.len()].copy_from_slice(&fast.full_words);
+                            fast.mark_slot_full(slot_idx, slot_gen);
+                            fast.tile_upload = TileUploadSource::Direct(fast.full_words.len());
+                        }
+                        _ => {
+                            fast.tile_upload = TileUploadSource::Full;
+                        }
+                    }
+                    push_full_copies(
+                        &mut fast.tile_copies,
+                        fast.base_words_len,
+                        fast.l0_masked_region.offset,
+                        fast.full_l0_border_count,
+                    );
+                }
+            } else if (!is_shared || !write_direct) && !fast.gpu_full {
+                fast.tile_upload = TileUploadSource::Full;
+                push_full_copies(
+                    &mut fast.tile_copies,
+                    fast.base_words_len,
+                    fast.l0_masked_region.offset,
+                    fast.full_l0_border_count,
+                );
+            }
+        } else if change.force_full {
+            fast.frame_tile_mode = FrameTileMode::Sparse;
+            let base_words_len = fast.base_words_len;
+            let l0_masked_word_offset = (fast.l0_masked_region.offset / 4) as usize;
+            let needed_words = if split_l0_y {
+                l0_masked_word_offset + l0_full as usize
+            } else {
+                base_words_len
+            };
+            let (dst_words, wrote_direct) = match direct_tiles.as_deref_mut() {
+                Some(dst) if dst.len() >= needed_words => (&mut dst[..needed_words], true),
+                _ => {
+                    fast.scratch_words.resize(needed_words, 0);
+                    (&mut fast.scratch_words[..needed_words], false)
+                }
+            };
+            let partition = cull::fill_full_ids_masked_partitioned(
+                &self.next_dirty_mask,
+                &fast.masked_spans,
+                &fast.full_words,
+                dst_words,
+                &mut fast.block_masks,
+                &mut fast.row_bufs,
+                split_l0_y.then_some(l0_masked_word_offset),
+            );
+            fast.counts = fast.full_counts;
+            if split_l0_y {
+                fast.l0_full_count = partition.full;
+                fast.l0_masked_count = partition.masked;
+                fast.l0_ll_count = partition.ll;
+            } else {
+                fast.l0_full_count = l0_full;
+                fast.l0_masked_count = 0;
+                fast.l0_ll_count = 0;
+            }
+            if wrote_direct {
+                if let Some(slot_idx) = direct_slot {
+                    fast.clear_slot_full(slot_idx);
+                }
+            }
+            let copy_words = if split_l0_y && partition.masked > 0 {
+                if base_words_len > 0 {
+                    fast.tile_copies.push((0, 0, base_words_len as u64 * 4));
+                }
+                fast.tile_copies.push((
+                    fast.l0_masked_region.offset,
+                    fast.l0_masked_region.offset,
+                    u64::from(partition.masked) * 4,
+                ));
+                l0_masked_word_offset + partition.masked as usize
+            } else {
+                if base_words_len > 0 {
+                    fast.tile_copies.push((0, 0, base_words_len as u64 * 4));
+                }
+                base_words_len
+            };
+            fast.tile_upload = if wrote_direct {
+                TileUploadSource::Direct(copy_words)
+            } else {
+                TileUploadSource::Scratch(copy_words)
+            };
+        } else if change.count == 0 {
+            fast.counts = [0; DECOMPOSITION_LEVELS];
+            fast.l0_full_count = 0;
+            fast.l0_masked_count = 0;
+            fast.l0_ll_count = 0;
+            fast.frame_tile_mode = FrameTileMode::Empty;
+        } else {
+            fast.frame_tile_mode = FrameTileMode::Sparse;
+            let mut parent = None;
+            let mut counts = [0u32; DECOMPOSITION_LEVELS];
+            let uma_layout = is_shared;
+            let tile_capacity_words = fast.tile_capacity_words;
+            enum TileSink<'a> {
+                Direct { buf: &'a mut [u32], len: usize },
+                Scratch(&'a mut Vec<u32>),
+            }
+            impl TileSink<'_> {
+                fn len(&self) -> usize {
+                    match self {
+                        Self::Direct { len, .. } => *len,
+                        Self::Scratch(vec) => vec.len(),
+                    }
+                }
+                fn push(&mut self, word: u32) {
+                    match self {
+                        Self::Direct { buf, len } => {
+                            buf[*len] = word;
+                            *len += 1;
+                        }
+                        Self::Scratch(vec) => vec.push(word),
+                    }
+                }
+                fn extend_le(&mut self, words: &[u32]) {
+                    match self {
+                        Self::Direct { buf, len } => {
+                            let end = *len + words.len();
+                            for (dst, &src) in buf[*len..end].iter_mut().zip(words) {
+                                *dst = src.to_le();
+                            }
+                            *len = end;
+                        }
+                        Self::Scratch(vec) => vec.extend(words.iter().map(|id| id.to_le())),
+                    }
+                }
+                fn buf_mut(&mut self) -> &mut [u32] {
+                    match self {
+                        Self::Direct { buf, .. } => buf,
+                        Self::Scratch(vec) => vec.as_mut_slice(),
+                    }
+                }
+            }
+            let min_direct_len = if uma_layout {
+                tile_capacity_words
+            } else {
+                fast.base_words_len
+            };
+            let mut sink = match direct_tiles {
+                Some(dst) if dst.len() >= min_direct_len => TileSink::Direct { buf: dst, len: 0 },
+                _ => {
+                    if uma_layout {
+                        if fast.scratch_words.len() < tile_capacity_words {
+                            fast.scratch_words.resize(tile_capacity_words, 0);
+                        }
+                    } else {
+                        fast.scratch_words.clear();
+                    }
+                    TileSink::Scratch(&mut fast.scratch_words)
+                }
+            };
+            let (pw, ph) = layout.plane_size(Component::Y);
+            let mut l0_full_count = 0u32;
+            let mut l0_masked_count = 0u32;
+            let mut max_uma_words = 0usize;
+            for (index, level) in (0..DECOMPOSITION_LEVELS).rev().enumerate() {
+                let selected = cull::select_tiles(
+                    layout,
+                    level,
+                    &change.bits,
+                    parent.as_deref(),
+                    None,
+                    Some(&self.next_dirty_mask),
+                );
+                counts[index] = u32::try_from(selected.ids.len()).unwrap_or(u32::MAX);
+                if !selected.ids.is_empty() {
+                    if uma_layout {
+                        let region_off = fast.regions[index].offset;
+                        let region_word_off = (region_off / 4) as usize;
+                        if split_l0_y && level == 0 {
+                            let dst = sink.buf_mut();
+                            let mut full_len = 0usize;
+                            for &id in &selected.ids {
+                                let raw = u32::from_le(id);
+                                let tx = raw & 0xFFF;
+                                let ty = (raw >> 16) & 0x1FF;
+                                if (raw >> 30) == 0 && cull::is_interior_l0_tile(tx, ty, pw, ph) {
+                                    dst[region_word_off + full_len] = id;
+                                    full_len += 1;
+                                }
+                            }
+                            if full_len > 0 {
+                                fast.tile_copies.push((
+                                    region_off,
+                                    region_off,
+                                    full_len as u64 * 4,
+                                ));
+                                l0_full_count = full_len as u32;
+                                max_uma_words = max_uma_words.max(region_word_off + full_len);
+                            }
+                            let masked_off = fast.l0_masked_region.offset;
+                            let masked_word_off = (masked_off / 4) as usize;
+                            let mut masked_len = 0usize;
+                            for &id in &selected.ids {
+                                let raw = u32::from_le(id);
+                                let tx = raw & 0xFFF;
+                                let ty = (raw >> 16) & 0x1FF;
+                                if (raw >> 30) != 0 || !cull::is_interior_l0_tile(tx, ty, pw, ph) {
+                                    dst[masked_word_off + masked_len] = id;
+                                    masked_len += 1;
+                                }
+                            }
+                            if masked_len > 0 {
+                                fast.tile_copies.push((
+                                    masked_off,
+                                    masked_off,
+                                    masked_len as u64 * 4,
+                                ));
+                                l0_masked_count = masked_len as u32;
+                                max_uma_words = max_uma_words.max(masked_word_off + masked_len);
+                            }
+                        } else {
+                            let dst = sink.buf_mut();
+                            let end = region_word_off + selected.ids.len();
+                            for (d, &src) in dst[region_word_off..end].iter_mut().zip(&selected.ids)
+                            {
+                                *d = src.to_le();
+                            }
+                            fast.tile_copies.push((
+                                region_off,
+                                region_off,
+                                selected.ids.len() as u64 * 4,
+                            ));
+                            max_uma_words = max_uma_words.max(end);
+                        }
+                    } else if split_l0_y && level == 0 {
+                        let full_start = sink.len();
+                        for &id in &selected.ids {
+                            let raw = u32::from_le(id);
+                            let tx = raw & 0xFFF;
+                            let ty = (raw >> 16) & 0x1FF;
+                            if (raw >> 30) == 0 && cull::is_interior_l0_tile(tx, ty, pw, ph) {
+                                sink.push(id);
+                            }
+                        }
+                        let full_len = sink.len() - full_start;
+                        if full_len > 0 {
+                            fast.tile_copies.push((
+                                full_start as u64 * 4,
+                                fast.regions[index].offset,
+                                full_len as u64 * 4,
+                            ));
+                            l0_full_count = full_len as u32;
+                        }
+                        let masked_start = sink.len();
+                        for &id in &selected.ids {
+                            let raw = u32::from_le(id);
+                            let tx = raw & 0xFFF;
+                            let ty = (raw >> 16) & 0x1FF;
+                            if (raw >> 30) != 0 || !cull::is_interior_l0_tile(tx, ty, pw, ph) {
+                                sink.push(id);
+                            }
+                        }
+                        let masked_len = sink.len() - masked_start;
+                        if masked_len > 0 {
+                            fast.tile_copies.push((
+                                masked_start as u64 * 4,
+                                fast.l0_masked_region.offset,
+                                masked_len as u64 * 4,
+                            ));
+                            l0_masked_count = masked_len as u32;
+                        }
+                    } else {
+                        let src_off = sink.len() as u64 * 4;
+                        sink.extend_le(&selected.ids);
+                        fast.tile_copies.push((
+                            src_off,
+                            fast.regions[index].offset,
+                            selected.ids.len() as u64 * 4,
+                        ));
+                    }
+                }
+                parent = Some(selected.coverage);
+            }
+            let total_words = if uma_layout {
+                max_uma_words
+            } else {
+                sink.len()
+            };
+            let wrote_direct = matches!(sink, TileSink::Direct { .. });
+            if wrote_direct {
+                if let Some(slot_idx) = direct_slot {
+                    fast.clear_slot_full(slot_idx);
+                }
+            }
+            let l0_count = counts[DECOMPOSITION_LEVELS - 1];
+            fast.counts = counts;
+            if split_l0_y {
+                fast.l0_full_count = l0_full_count;
+                fast.l0_masked_count = l0_masked_count;
+            } else {
+                fast.l0_full_count = l0_count;
+                fast.l0_masked_count = 0;
+            }
+            fast.l0_ll_count = 0;
+            fast.tile_upload = if wrote_direct {
+                TileUploadSource::Direct(total_words)
+            } else {
+                TileUploadSource::Scratch(total_words)
+            };
+        }
     }
 
     /// Records, after the passes, what `read` asks of textures, which
@@ -1292,7 +2882,7 @@ impl Decoder {
             (Read::Texture(target), Output::Picture(fill)) => {
                 self.encode_picture(encoder, target, *fill);
             }
-            (Read::Planes(targets), Output::Planes(PlaneFill::Copy)) => {
+            (Read::Planes(targets), Output::Planes(fill)) if matches!(**fill, PlaneFill::Copy) => {
                 self.encode_plane_copies(encoder, targets);
             }
             _ => {}
@@ -1301,15 +2891,20 @@ impl Decoder {
         // caller on Vulkan knows their layout between decodes,
         // `SHADER_READ_ONLY_OPTIMAL` (decision D61). Elsewhere it changes
         // nothing that matters.
-        let textures: Vec<&wgpu::Texture> = match read {
-            Read::Texture(target) => vec![target.texture()],
-            Read::Planes(targets) => targets.iter().map(|target| target.texture()).collect(),
-            Read::Nothing | Read::Yuv | Read::Rgb => Vec::new(),
+        let textures: [Option<&wgpu::Texture>; 3] = match read {
+            Read::Texture(target) => [Some(target.texture()), None, None],
+            Read::Planes(targets) => [
+                Some(targets[0].texture()),
+                Some(targets[1].texture()),
+                Some(targets[2].texture()),
+            ],
+            Read::Nothing | Read::Yuv | Read::Rgb => return,
         };
         encoder.transition_resources(
             std::iter::empty(),
             textures
                 .into_iter()
+                .flatten()
                 .filter(|texture| {
                     texture
                         .usage()
@@ -1324,38 +2919,81 @@ impl Decoder {
     }
 
     /// Records the decode of the frame the assembler holds into `encoder`,
-    /// its data uploaded through the queue: the passes, with the colour
-    /// conversion if `color` is given, and then what `read` asks of
-    /// textures. The caller marks the frame decoded once that cannot fail
-    /// any more.
+    /// its data uploaded through the queue (or directly into a mapped UMA slot
+    /// when ready): the passes, with the colour conversion if `color` is
+    /// given, and then what `read` asks of textures. The caller marks the frame
+    /// decoded once that cannot fail any more.
     fn record_assembled(
         &mut self,
         color: Option<&ColorParams>,
         read: Read<'_>,
+        prepared_planes: Option<PreparedPlanes>,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<(), GpuError> {
-        self.ensure_payload_capacity()?;
-        with_error_scope(&self.device, || self.upload())?;
-        let output = self.prepare_output(color, read)?;
-        let conceal = self.prepare_concealment()?;
-        self.encode_passes(encoder, color.is_some(), conceal, None, &output);
+        let conceal = self.will_conceal();
+        let prepared_fill_ref = prepared_planes.as_ref().map(|p| &*p.fill);
+        let target_kind = self.fast_target_kind(read, prepared_fill_ref);
+        let use_quad = target_kind != FastTargetKind::None;
+        self.prepare_dequant_work(use_quad, conceal, false);
+        self.prepare_fast_tiles(target_kind, conceal, false);
+        let prepared_upload = if let Some(prepared) = self.try_write_uma_for_record(conceal)? {
+            self.encode_staging_copies(encoder, prepared);
+            Some(prepared)
+        } else {
+            self.prepare_queue_write()?;
+            self.upload(conceal)?;
+            None
+        };
+        let tile_source = self.tile_binding_key_for_upload(prepared_upload);
+        let output = self.prepare_output(color, read, prepared_planes, tile_source)?;
+        let packed_fast = if target_kind == FastTargetKind::Packed {
+            Some(self.packed_fill_cached(tile_source)?)
+        } else {
+            None
+        };
+        let conceal = self.prepare_concealment(0, use_quad)?;
+        self.encode_passes(
+            encoder,
+            PassOptions {
+                slot_index: 0,
+                rgb: color.is_some(),
+                conceal,
+                queries: None,
+                packed_fast: packed_fast.as_deref(),
+            },
+            &output,
+        );
         self.encode_output(encoder, read, &output);
         Ok(())
     }
 
-    /// Records the decode of the frame the assembler holds, as
-    /// [`record_assembled`](Self::record_assembled) does, and submits it
-    /// without waiting for it. The frame counts as decoded only once it is
-    /// submitted: finishing the commands can still fail, as for a view in a
-    /// format the draw does not take, and then the frame is still there.
+    /// Records the decode of the frame the assembler holds and submits it
+    /// without waiting for it. On native backends this uses the upload ring
+    /// (writing into a mapped UMA or staging slot before taking the queue turn)
+    /// and schedules an asynchronous remap right after submission. On `wasm32`,
+    /// where nothing may block, it falls back to `record_assembled`.
     fn submit_assembled(
         &mut self,
         color: Option<&ColorParams>,
         read: Read<'_>,
+        prepared_planes: Option<PreparedPlanes>,
         hooks: Option<&mut dyn SubmissionHooks>,
     ) -> Result<(), GpuError> {
         self.check_device()?;
         self.compile_concealment()?;
+        let conceal = self.will_conceal();
+        let prepared_fill_ref = prepared_planes.as_ref().map(|p| &*p.fill);
+        let target_kind = self.fast_target_kind(read, prepared_fill_ref);
+        let use_quad = target_kind != FastTargetKind::None;
+        self.prepare_dequant_work(use_quad, conceal, true);
+        self.prepare_fast_tiles(target_kind, conceal, true);
+        #[cfg(not(target_arch = "wasm32"))]
+        let prepared_upload = Some(self.upload_mapped(true, conceal)?);
+        #[cfg(target_arch = "wasm32")]
+        let prepared_upload: Option<PreparedUpload> = None;
+        let slot_index = prepared_upload.map_or(0, |p| p.slot_index);
+        let tile_source = self.tile_binding_key_for_upload(prepared_upload);
+
         let turns = self.turns.clone();
         let mut recording = take_turn(turns.as_deref(), &self.device, &self.queue);
         let mut encoder = self
@@ -1371,32 +3009,105 @@ impl Decoder {
             queue: self.queue.clone(),
             submitted: false,
         };
-        let outcome = self
-            .record_assembled(color, read, &mut encoder)
-            .and_then(|()| {
-                with_error_scope(&self.device, || {
-                    if let Some(hooks) = after.hooks.as_deref_mut() {
-                        hooks.record(&mut encoder);
-                        hooks.before_submit(&self.queue);
+        let outcome = (|| {
+            if self.uncaptured.has_error() {
+                return Err(GpuError::Device(
+                    self.uncaptured
+                        .take()
+                        .unwrap_or_else(|| "wgpu device error".to_owned()),
+                ));
+            }
+            let output = self.prepare_output(color, read, prepared_planes, tile_source)?;
+            let packed_fast = if target_kind == FastTargetKind::Packed {
+                Some(self.packed_fill_cached(tile_source)?)
+            } else {
+                None
+            };
+            let conceal = self.prepare_concealment(slot_index, use_quad)?;
+            if let Some(prepared) = prepared_upload {
+                self.encode_staging_copies(&mut encoder, prepared);
+            } else {
+                self.prepare_queue_write()?;
+                self.upload(conceal)?;
+            }
+            self.encode_passes(
+                &mut encoder,
+                PassOptions {
+                    slot_index,
+                    rgb: color.is_some(),
+                    conceal,
+                    queries: None,
+                    packed_fast: packed_fast.as_deref(),
+                },
+                &output,
+            );
+            self.encode_output(&mut encoder, read, &output);
+            let encode_and_submit = || {
+                let mut begin_cmd = None;
+                let mut end_cmd = None;
+                if let Some(hooks) = after.hooks.as_deref_mut() {
+                    begin_cmd = hooks.begin_record(&self.device);
+                    hooks.record(&mut encoder);
+                    end_cmd = hooks.end_record(&self.device);
+                    hooks.before_submit(&self.queue);
+                }
+                let submission = match (begin_cmd, end_cmd) {
+                    (None, None) => submit(&self.queue, turns.as_deref(), [encoder.finish()]),
+                    (Some(begin), None) => {
+                        submit(&self.queue, turns.as_deref(), [begin, encoder.finish()])
                     }
-                    submit(&self.queue, turns.as_deref(), [encoder.finish()]);
-                })
-            });
+                    (None, Some(end)) => {
+                        submit(&self.queue, turns.as_deref(), [encoder.finish(), end])
+                    }
+                    (Some(begin), Some(end)) => submit(
+                        &self.queue,
+                        turns.as_deref(),
+                        [begin, encoder.finish(), end],
+                    ),
+                };
+                if let Some(hooks) = after.hooks.as_deref_mut() {
+                    hooks.on_submitted(submission.clone());
+                }
+                submission
+            };
+            if matches!(output, Output::Picture(Fill::Draw)) {
+                with_error_scope(&self.device, encode_and_submit)
+            } else {
+                let submission = encode_and_submit();
+                if self.uncaptured.has_error() {
+                    Err(GpuError::Device(
+                        self.uncaptured
+                            .take()
+                            .unwrap_or_else(|| "wgpu device error".to_owned()),
+                    ))
+                } else {
+                    Ok(submission)
+                }
+            }
+        })();
         after.submitted = outcome.is_ok();
         drop(after);
-        if outcome.is_ok() {
+        if let Ok(submission) = &outcome {
+            self.direct_slot = None;
+            if let Some(prepared) = prepared_upload {
+                self.uploads.begin_remap(
+                    prepared.slot_index,
+                    prepared.remap_table,
+                    submission.clone(),
+                );
+            }
             recording.submitted();
         }
         drop(recording);
         if outcome.is_ok() {
+            self.commit_dequant_dirty();
             self.assembler.mark_frame_decoded();
         }
-        // Nothing waits for the work, so nothing else polls the device: one
-        // poll that does not wait hands back what finished work held, and
-        // tells of a lost device.
-        notice_loss(&self.device, &self.lost);
+        if outcome.is_err() || self.uncaptured.has_error() || prepared_upload.is_none() {
+            notice_loss(&self.device, &self.lost);
+        }
         self.check_device()?;
-        outcome
+        outcome.map(drop)
     }
 
     /// An error unless `target` shows a texture the picture can be put into:
@@ -1425,19 +3136,17 @@ impl Decoder {
         Ok(())
     }
 
-    /// An error unless `targets` show three different textures that the Y,
-    /// Cb and Cr planes, in that order, can be copied into.
+    /// An error unless `targets` show three different textures in
+    /// [`PLANE_FORMAT`] that the Y, Cb and Cr planes, in that order, can be
+    /// copied into (or stored into on Metal with `STORAGE_BINDING`).
     fn check_plane_targets(&self, targets: [&wgpu::TextureView; 3]) -> Result<(), GpuError> {
+        let usage = wgpu::TextureUsages::COPY_DST;
         for (component, target) in Component::ALL.into_iter().zip(targets) {
+            let texture = target.texture();
             let size = self.layout().plane_size(component);
-            let usage = wgpu::TextureUsages::COPY_DST;
-            if let Some(problem) = target_problem(
-                target.texture(),
-                &[PLANE_FORMAT],
-                usage,
-                "the plane's",
-                size,
-            ) {
+            if let Some(problem) =
+                target_problem(texture, &[PLANE_FORMAT], usage, "the plane's", size)
+            {
                 return Err(GpuError::Texture(format!(
                     "the texture of the {component:?} plane {problem}"
                 )));
@@ -1601,61 +3310,126 @@ impl Decoder {
     }
 
     /// Records the GPU stages of a frame into `encoder`: dequantisation, the
-    /// inverse transform and, with `rgb`, the colour conversion. With
-    /// `queries` each pass writes its timestamps. When `output` stores the
+    /// inverse transform and, with `opts.rgb`, the colour conversion. With
+    /// `opts.queries` each pass writes its timestamps. When `output` stores the
     /// planes into textures, the levels that write planes store them there.
     fn encode_passes(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        rgb: bool,
-        conceal: bool,
-        queries: Option<&StageQueries>,
+        opts: PassOptions<'_>,
         output: &Output,
     ) {
+        let PassOptions {
+            slot_index,
+            rgb,
+            conceal,
+            queries,
+            packed_fast,
+        } = opts;
+        let idwt_fill = packed_fast.or(match output {
+            Output::Planes(fill) => Some(&**fill),
+            _ => None,
+        });
+        let fast_dequant = packed_fast.is_some() || output_uses_fast_tiles(output);
         // Each pass is a stage of its own.
         let writes = |pass: u32| queries.map(|q| q.writes(Some(pass), Some(pass)));
 
         if conceal {
             self.encode_conceal_copy(encoder);
         }
+        if self.last_dequant_quad != fast_dequant {
+            self.encode_clear_coarse_pyramid(encoder);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dequant"),
                 timestamp_writes: writes(0),
             });
-            pass.set_pipeline(&self.pipelines.dequant.pipeline);
-            pass.set_bind_group(0, &self.dequant_bind_group, &[]);
-            pass.dispatch_workgroups(self.dequant_grid.0, self.dequant_grid.1, 1);
+            let slot = self.uploads.slot(slot_index);
+            let (clear_pipeline, main_pipeline, dequant_bg) = if fast_dequant {
+                let stages = self
+                    .quad_dequant
+                    .as_ref()
+                    .expect("fast texture path has quad dequant");
+                let bg = slot
+                    .quad_dequant_bind_group
+                    .as_ref()
+                    .expect("fast texture path has quad bind group");
+                (&stages.clear.pipeline, &stages.main.pipeline, bg)
+            } else {
+                (
+                    &self.pipelines.dequant_clear.pipeline,
+                    &self.pipelines.dequant.pipeline,
+                    &slot.dequant_bind_group,
+                )
+            };
+            if self.pending_clear_count > 0 {
+                let grid = grid_for(u64::from(self.pending_clear_count));
+                pass.set_pipeline(clear_pipeline);
+                pass.set_bind_group(0, dequant_bg, &[]);
+                pass.dispatch_workgroups(grid.0, grid.1, 1);
+            }
+            if self.pending_decode_count > 0 {
+                let grid = grid_for(u64::from(self.pending_decode_count));
+                pass.set_pipeline(main_pipeline);
+                pass.set_bind_group(0, dequant_bg, &[]);
+                pass.dispatch_workgroups(grid.0, grid.1, 1);
+            }
             // A dispatch of a compute pass sees the writes of the ones
             // before it: the concealment, the frame's coarsest level.
             if let (true, Some(resources)) = (conceal, &self.conceal) {
-                pass.set_pipeline(&resources.pipeline);
-                pass.set_bind_group(0, &resources.bind_group, &[]);
-                pass.dispatch_workgroups(self.dequant_grid.0, self.dequant_grid.1, 1);
+                if fast_dequant {
+                    if let (Some(pipeline), Some(conceal_bg)) = (
+                        resources.quad_pipeline.as_ref(),
+                        self.uploads.quad_conceal_bind_group(slot_index),
+                    ) {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, conceal_bg, &[]);
+                        pass.dispatch_workgroups(self.dequant_grid.0, self.dequant_grid.1, 1);
+                    }
+                } else if let Some(conceal_bg) = self.uploads.conceal_bind_group(slot_index) {
+                    pass.set_pipeline(&resources.pipeline);
+                    pass.set_bind_group(0, conceal_bg, &[]);
+                    pass.dispatch_workgroups(self.dequant_grid.0, self.dequant_grid.1, 1);
+                }
             }
         }
 
-        {
+        if self.texture_idwt && fast_dequant {
+            // A storage write is not visible to a sample in the same pass.
+            // Each level stores the lowpass the next one samples, so each
+            // level is its own pass. The timestamp still covers the whole
+            // inverse: it starts with the coarsest pass and ends with the finest.
+            let last = self.idwt_stages.len().saturating_sub(1);
+            let skip_empty = queries.is_none();
+            for (index, stage) in self.idwt_stages.iter().enumerate() {
+                if skip_empty
+                    && self
+                        .fast
+                        .as_ref()
+                        .is_some_and(|fast| fast.counts[index] == 0)
+                {
+                    continue;
+                }
+                // Middle passes carry no timestamp. A write that sets neither
+                // index is rejected.
+                let begin = (index == 0).then_some(1);
+                let end = (index == last).then_some(1);
+                let stamp = queries
+                    .and_then(|q| (begin.is_some() || end.is_some()).then(|| q.writes(begin, end)));
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("idwt"),
+                    timestamp_writes: stamp,
+                });
+                self.dispatch_idwt(&mut pass, index, stage, idwt_fill);
+            }
+        } else {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("idwt"),
                 timestamp_writes: writes(1),
             });
-            let stores = match output {
-                Output::Planes(PlaneFill::Store(bind_groups)) => bind_groups.as_slice(),
-                _ => &[],
-            };
             for (index, stage) in self.idwt_stages.iter().enumerate() {
-                match (stores.get(index), &self.pipelines.idwt_planes) {
-                    (Some(Some(bind_group)), Some(planes)) => {
-                        pass.set_pipeline(&planes.pipeline);
-                        pass.set_bind_group(0, bind_group, &[]);
-                    }
-                    _ => {
-                        pass.set_pipeline(&self.pipelines.idwt.pipeline);
-                        pass.set_bind_group(0, &stage.bind_group, &[]);
-                    }
-                }
-                pass.dispatch_workgroups(stage.grid.0, stage.grid.1, stage.grid.2);
+                self.dispatch_idwt(&mut pass, index, stage, idwt_fill);
             }
         }
 
@@ -1667,6 +3441,127 @@ impl Decoder {
             pass.set_pipeline(&self.pipelines.yuv2rgb.pipeline);
             pass.set_bind_group(0, &resources.bind_group, &[]);
             pass.dispatch_workgroups(resources.grid.0, resources.grid.1, 1);
+        }
+    }
+
+    /// One inverse-transform level. A fast 16-bit level launches one workgroup
+    /// per tile id and skips the level when that list is empty. The timestamp
+    /// pass around it is still opened.
+    fn dispatch_idwt<'pass>(
+        &'pass self,
+        pass: &mut wgpu::ComputePass<'pass>,
+        index: usize,
+        stage: &'pass IdwtStage,
+        idwt_fill: Option<&'pass PlaneFill>,
+    ) {
+        let (
+            plane_pipeline,
+            plane_y_full_pipeline,
+            plane_y_ll_pipeline,
+            ll_pipeline,
+            coarse_pipeline,
+            coarse_f16_pipeline,
+            mixed_pipeline,
+            plane_y_masked_bind_group,
+            stores,
+            fast_tiles,
+        ) = match idwt_fill {
+            Some(PlaneFill::Store {
+                pipeline,
+                plane_y_full_pipeline,
+                plane_y_ll_pipeline,
+                ll_pipeline,
+                coarse_pipeline,
+                coarse_f16_pipeline,
+                mixed_pipeline,
+                plane_y_masked_bind_group,
+                bind_groups,
+                fast_tiles,
+            }) => (
+                Some(pipeline),
+                plane_y_full_pipeline.as_ref(),
+                plane_y_ll_pipeline.as_ref(),
+                ll_pipeline.as_ref(),
+                coarse_pipeline.as_ref(),
+                coarse_f16_pipeline.as_ref(),
+                mixed_pipeline.as_ref(),
+                plane_y_masked_bind_group.as_ref(),
+                bind_groups.as_slice(),
+                *fast_tiles,
+            ),
+            _ => (
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[][..],
+                false,
+            ),
+        };
+        let decomposition = DECOMPOSITION_LEVELS - 1 - index;
+        let selected_pipeline = if decomposition > TEXTURE_FP16_LEVELS {
+            coarse_pipeline.or(plane_pipeline)
+        } else if decomposition == TEXTURE_FP16_LEVELS {
+            coarse_f16_pipeline.or(coarse_pipeline).or(plane_pipeline)
+        } else if decomposition == 0 {
+            plane_pipeline
+        } else if stage.writes_plane {
+            mixed_pipeline.or(plane_pipeline)
+        } else {
+            ll_pipeline.or(plane_pipeline)
+        };
+        if let (Some(Some(bind_group)), Some(pipeline)) = (stores.get(index), selected_pipeline) {
+            if decomposition == 0 && fast_tiles && self.texture_idwt {
+                if let (Some(fast), Some(ll_only_pipeline)) =
+                    (self.fast.as_ref(), plane_y_ll_pipeline)
+                {
+                    if fast.l0_ll_count > 0 {
+                        pass.set_pipeline(ll_only_pipeline);
+                        pass.set_bind_group(0, bind_group, &[]);
+                        pass.dispatch_workgroups(2, fast.l0_ll_count, 1);
+                    }
+                    if fast.l0_full_count > 0 {
+                        let full_pipeline = plane_y_full_pipeline.unwrap_or(pipeline);
+                        pass.set_pipeline(full_pipeline);
+                        pass.set_bind_group(0, bind_group, &[]);
+                        pass.dispatch_workgroups(2, fast.l0_full_count, 1);
+                    }
+                    if fast.l0_masked_count > 0 {
+                        let masked_bind_group = plane_y_masked_bind_group.unwrap_or(bind_group);
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, masked_bind_group, &[]);
+                        pass.dispatch_workgroups(2, fast.l0_masked_count, 1);
+                    }
+                    return;
+                }
+            }
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            if fast_tiles {
+                match self.fast.as_ref() {
+                    Some(fast) if fast.counts[index] > 0 => {
+                        if self.texture_idwt {
+                            pass.dispatch_workgroups(2, fast.counts[index], 1);
+                        } else {
+                            pass.dispatch_workgroups(fast.counts[index], 1, 1);
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        pass.dispatch_workgroups(stage.grid.0, stage.grid.1, stage.grid.2);
+                    }
+                }
+            } else {
+                pass.dispatch_workgroups(stage.grid.0, stage.grid.1, stage.grid.2);
+            }
+        } else {
+            pass.set_pipeline(&self.pipelines.idwt.pipeline);
+            pass.set_bind_group(0, &stage.bind_group, &[]);
+            pass.dispatch_workgroups(stage.grid.0, stage.grid.1, stage.grid.2);
         }
     }
 
@@ -1715,10 +3610,8 @@ impl Decoder {
         }
 
         if let Some(resources) = &self.color {
-            with_error_scope(&self.device, || {
-                self.queue
-                    .write_buffer(&resources.params, 0, bytemuck::bytes_of(&params));
-            })?;
+            self.queue
+                .write_buffer(&resources.params, 0, bytemuck::bytes_of(&params));
         }
         Ok(())
     }
@@ -1763,14 +3656,30 @@ impl Decoder {
             return Ok(None);
         };
         let (width, height) = self.layout().level_size(level);
-        let bytes = u64::from(width) * u64::from(height) * 4;
+        let samples = (width as usize) * (height as usize);
+        let f16_ll = if band == Band::Ll {
+            self.ll_f16
+                .as_ref()
+                .and_then(|buf| Some((buf, self.buffers.ll_f16_offset(component, level)?)))
+        } else {
+            None
+        };
+        let (source, source_offset, copy_bytes) = if let Some((buf, ll_offset)) = f16_ll {
+            (
+                buf,
+                u64::from(ll_offset) * 2,
+                (samples as u64 * 2).next_multiple_of(4),
+            )
+        } else {
+            (&self.pyramid, u64::from(offset) * 4, samples as u64 * 4)
+        };
 
         self.check_device()?;
         let mut recording = take_turn(self.turns.as_deref(), &self.device, &self.queue);
         let submitted = with_error_scope(&self.device, || {
             let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("band readback"),
-                size: bytes,
+                size: copy_bytes,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1779,7 +3688,7 @@ impl Decoder {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("band readback"),
                 });
-            encoder.copy_buffer_to_buffer(&self.pyramid, u64::from(offset) * 4, &staging, 0, bytes);
+            encoder.copy_buffer_to_buffer(source, source_offset, &staging, 0, copy_bytes);
             submit(&self.queue, self.turns.as_deref(), [encoder.finish()]);
             staging
         });
@@ -1787,186 +3696,527 @@ impl Decoder {
             recording.submitted();
         }
         drop(recording);
-        let copied = submitted.and_then(|staging| read_back(&self.device, &staging, bytes));
+        let copied = submitted.and_then(|staging| read_back(&self.device, &staging, copy_bytes));
         // As in run_gpu: a failure on a device that was lost meanwhile is the loss.
         self.check_device()?;
         let data = copied?;
-        Ok(Some(
-            data.chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        ))
-    }
-
-    /// Grows the payload buffer if the assembled frame does not fit.
-    ///
-    /// A frame whose payload is larger than the device can bind is an error,
-    /// not a crash. This can only happen with a huge stream: a 4K frame whose
-    /// every block is as large as the format allows is about 200 MiB, and the
-    /// WebGPU default limit is 128 MiB.
-    fn ensure_payload_capacity(&mut self) -> Result<(), GpuError> {
-        let needed_words = self.assembler.frame().payload().len() + PAYLOAD_PADDING_WORDS;
-        if needed_words <= self.payload_capacity_words {
-            return Ok(());
+        if f16_ll.is_some() {
+            Ok(Some(
+                data.chunks_exact(2)
+                    .take(samples)
+                    .map(|c| Self::f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect(),
+            ))
+        } else {
+            Ok(Some(
+                data.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            ))
         }
-
-        let limit_bytes = buffer_limit(&self.device);
-        let capacity_bytes =
-            payload_capacity_bytes(needed_words, limit_bytes).ok_or(GpuError::LimitExceeded {
-                what: "the payload of this frame",
-                needed: needed_words as u64 * 4,
-                limit: limit_bytes & !3,
-            })?;
-        let (payload, bind_group) = with_error_scope(&self.device, || {
-            let payload = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("payload"),
-                size: capacity_bytes,
-                usage: frame_buffer_usage(self.shared_uploads),
-                mapped_at_creation: false,
-            });
-            let bind_group = dequant_bind_group(
-                &self.device,
-                &self.pipelines.dequant,
-                &payload,
-                &self.block_offsets,
-                &self.pyramid,
-                &self.dequant_params,
-            );
-            (payload, bind_group)
-        })?;
-
-        // Work already submitted keeps the old buffer until it is done.
-        std::mem::replace(&mut self.payload, payload).destroy();
-        self.payload_capacity_words = (capacity_bytes / 4) as usize;
-        self.dequant_bind_group = bind_group;
-        Ok(())
     }
 
-    /// Bytes of the block table: where the payload starts in the upload
+    #[cfg(not(target_arch = "wasm32"))]
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = u32::from(bits & 0x8000) << 16;
+        let exp = u32::from((bits >> 10) & 0x1F);
+        let frac = u32::from(bits & 0x03FF);
+        let f32_bits = if exp == 0 {
+            if frac == 0 {
+                sign
+            } else {
+                let mut m = frac;
+                let mut e = 127 - 15 + 1;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x03FF) << 13)
+            }
+        } else if exp == 0x1F {
+            sign | (0xFF << 23) | (frac << 13)
+        } else {
+            sign | ((exp + 127 - 15) << 23) | (frac << 13)
+        };
+        f32::from_bits(f32_bits)
+    }
+
+    /// Bytes of the block table: where the dequant worklist starts in the staging
     /// buffer.
     fn table_capacity_bytes(&self) -> u64 {
         u64::from(self.layout().block_count()) * 4
     }
 
-    /// Writes the block table and the payload of the assembled frame into
-    /// the upload buffer, which is made, or made larger, first if it has to
-    /// be, and returns the bytes of each for the copies at the start of the
-    /// frame's command buffer. The previous frame is done, so mapping the
-    /// buffer waits for nothing.
-    fn upload_mapped(&mut self) -> Result<(u64, u64), GpuError> {
-        if self.shared_uploads {
-            return self.upload_in_place();
+    /// Maximum bytes of `dequant_work`: where the payload starts in the staging
+    /// buffer.
+    fn dequant_work_capacity_bytes(&self) -> u64 {
+        (3 + 2 * u64::from(self.layout().block_count())) * 4
+    }
+
+    fn tile_capacity_bytes(&self) -> u64 {
+        self.fast.as_ref().map_or(0, |fast| fast.tile_ids.size())
+    }
+
+    #[cfg(test)]
+    fn total_work_capacity_bytes(&self) -> u64 {
+        let base = self.dequant_work_capacity_bytes();
+        let tile_cap = self.tile_capacity_bytes();
+        if tile_cap == 0 {
+            base
+        } else {
+            let align = u64::from(
+                self.device
+                    .limits()
+                    .min_storage_buffer_offset_alignment
+                    .max(16),
+            );
+            super::resources::align_up_u64(base.max(16), align) + tile_cap
         }
-        let payload_start = self.table_capacity_bytes();
-        let capacity_bytes = payload_start + self.payload_capacity_words as u64 * 4;
-        let upload = match &mut self.upload {
-            Some(upload) if upload.buffer.size() >= capacity_bytes => upload,
-            slot => {
-                let buffer = with_error_scope(&self.device, || {
-                    self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("frame upload"),
-                        size: capacity_bytes,
-                        usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
-                        mapped_at_creation: true,
-                    })
-                })?;
-                // Work already submitted keeps the old buffer until it is done.
-                if let Some(old) = slot.take() {
-                    old.buffer.destroy();
-                }
-                slot.insert(FrameUpload {
-                    buffer,
-                    mapped: true,
-                })
+    }
+
+    fn will_conceal(&self) -> bool {
+        self.concealment && self.assembler.received_blocks() < self.assembler.total_blocks()
+    }
+
+    /// Builds the compact worklist of received blocks to decode and previously
+    /// dirty missing blocks to clear, without mutating `dirty_mask` until the
+    /// submission succeeds.
+    fn prepare_dequant_work(&mut self, use_quad: bool, conceal: bool, write_direct: bool) {
+        self.pending_dequant_quad = use_quad && self.fast.is_some();
+        let base_work_cap = self.dequant_work_capacity_bytes();
+        let filled = self.assembler.filled();
+        let offsets = self.assembler.block_offsets();
+        let n_blocks = self.block_band.len();
+        let filled_len = filled.len();
+        let max_words = 3 + filled_len + n_blocks;
+        let direct_dst = if write_direct {
+            self.direct_slot
+                .and_then(|slot_idx| self.uploads.slot_work_mut(slot_idx, base_work_cap))
+                .filter(|dst| dst.len() >= max_words)
+        } else {
+            None
+        };
+        let out_words: &mut [u32] = if let Some(dst) = direct_dst {
+            dst
+        } else {
+            if self.work_scratch.len() < max_words {
+                self.work_scratch.resize(max_words, 0);
             }
+            &mut self.work_scratch
         };
-        if !upload.mapped {
-            map_for_writing(&self.device, &[&upload.buffer])?;
-            upload.mapped = true;
+
+        let clear_offset = 2 + 2 * filled_len as u32;
+        out_words[0] = filled_len as u32;
+        out_words[1] = clear_offset;
+
+        let decode_out = &mut out_words[2..2 + 2 * filled_len];
+        let block_band = &self.block_band;
+        let next_dirty = &mut self.next_dirty_mask;
+        if filled_len == n_blocks {
+            next_dirty.fill(!0u64);
+            let rem = n_blocks & 63;
+            if rem != 0 {
+                if let Some(last) = next_dirty.last_mut() {
+                    *last = (1u64 << rem) - 1;
+                }
+            }
+            for (pair, &block_index) in decode_out.chunks_exact_mut(2).zip(filled) {
+                let idx = block_index as usize;
+                let band_slot = u32::from(block_band[idx]);
+                pair[0] = (band_slot << 24) | block_index;
+                pair[1] = offsets[idx];
+            }
+            out_words[2 + 2 * filled_len] = 0;
+            self.work_words = 3 + 2 * filled_len;
+            self.pending_decode_count = filled_len as u32;
+            self.pending_clear_count = 0;
+            self.pending_has_dirty = filled_len > 0;
+            return;
         }
 
-        let frame = self.assembler.frame();
-        let table: &[u8] = bytemuck::cast_slice(frame.block_offsets());
-        let payload: &[u8] = bytemuck::cast_slice(frame.payload());
-        let payload_bytes = (payload.len() + PAYLOAD_PADDING_WORDS * 4) as u64;
+        next_dirty.fill(0);
+        for (pair, &block_index) in decode_out.chunks_exact_mut(2).zip(filled) {
+            let idx = block_index as usize;
+            next_dirty[idx >> 6] |= 1u64 << (idx & 63);
+            let band_slot = u32::from(block_band[idx]);
+            pair[0] = (band_slot << 24) | block_index;
+            pair[1] = offsets[idx];
+        }
+
+        let (prev_has_dirty, prev_dirty_mask) = if self.pending_dequant_quad {
+            let fast = self.fast.as_ref().expect("quad dequant has fast tiles");
+            (fast.quad_has_dirty, fast.quad_dirty_mask.as_slice())
+        } else {
+            (self.has_dirty, self.dirty_mask.as_slice())
+        };
+        if !prev_has_dirty {
+            out_words[2 + 2 * filled_len] = 0;
+            self.work_words = 3 + 2 * filled_len;
+            self.pending_decode_count = filled_len as u32;
+            self.pending_clear_count = 0;
+            self.pending_has_dirty = filled_len > 0;
+            return;
+        }
+
+        let clear_count_pos = 2 + 2 * filled_len;
+        let mut write_pos = clear_count_pos + 1;
+        let mut clear_count = 0u32;
+        let mut concealed_kept = false;
+        let first_detail = self.first_detail_block;
+        for (w, (&dirty_w, next_w)) in prev_dirty_mask
+            .iter()
+            .zip(next_dirty.iter_mut())
+            .enumerate()
         {
-            let mut view = upload
-                .buffer
-                .slice(..payload_start + payload_bytes)
-                .get_mapped_range_mut()
-                .map_err(|error| GpuError::Device(error.to_string()))?;
-            let start = payload_start as usize;
-            view.slice(..table.len()).copy_from_slice(table);
-            view.slice(start..start + payload.len())
-                .copy_from_slice(payload);
-            view.slice(start + payload.len()..start + payload_bytes as usize)
-                .fill(0);
+            let mut stale = dirty_w & !*next_w;
+            if stale == 0 {
+                continue;
+            }
+            let base = (w as u32) << 6;
+            while stale != 0 {
+                let bit = stale.trailing_zeros();
+                stale &= stale - 1;
+                let block_index = base + bit;
+                if conceal && block_index >= first_detail {
+                    *next_w |= 1u64 << bit;
+                    concealed_kept = true;
+                } else {
+                    let band_slot = u32::from(block_band[block_index as usize]);
+                    out_words[write_pos] = (band_slot << 24) | block_index;
+                    write_pos += 1;
+                    clear_count += 1;
+                }
+            }
         }
-        with_error_scope(&self.device, || upload.buffer.unmap())?;
-        upload.mapped = false;
-        Ok((table.len() as u64, payload_bytes))
+        out_words[clear_count_pos] = clear_count;
+        self.work_words = write_pos;
+        self.pending_decode_count = filled_len as u32;
+        self.pending_clear_count = clear_count;
+        self.pending_has_dirty = filled_len > 0 || concealed_kept;
     }
 
-    /// Writes the block table and the payload of the assembled frame where
-    /// the shaders read them, on a GPU that shares its memory with the CPU
-    /// (decision D53): no upload buffer, and no copies at the start of the
-    /// frame's command buffer, whose sizes this returns as zero. The previous
-    /// frame is done, so mapping the buffers waits for nothing.
-    fn upload_in_place(&mut self) -> Result<(u64, u64), GpuError> {
-        let written = map_for_writing(&self.device, &[&self.block_offsets, &self.payload])
-            .and_then(|()| self.write_in_place());
-        // Unmapped whatever happened: a buffer left mapped would fail every
-        // later decode and every write through the queue.
-        let unmapped = with_error_scope(&self.device, || {
-            self.block_offsets.unmap();
-            self.payload.unmap();
-        });
-        written?;
-        unmapped?;
-        Ok((0, 0))
+    fn commit_dequant_dirty(&mut self) {
+        if self.pending_dequant_quad {
+            if let Some(fast) = &mut self.fast {
+                std::mem::swap(&mut fast.quad_dirty_mask, &mut self.next_dirty_mask);
+                fast.quad_has_dirty = self.pending_has_dirty;
+            }
+        } else {
+            std::mem::swap(&mut self.dirty_mask, &mut self.next_dirty_mask);
+            self.has_dirty = self.pending_has_dirty;
+        }
+        self.last_dequant_quad = self.pending_dequant_quad;
     }
 
-    /// The writing of [`upload_in_place`](Self::upload_in_place), into the
-    /// mapped buffers.
-    fn write_in_place(&self) -> Result<(), GpuError> {
-        let frame = self.assembler.frame();
-        let table: &[u8] = bytemuck::cast_slice(frame.block_offsets());
-        let payload: &[u8] = bytemuck::cast_slice(frame.payload());
-        let padded = payload.len() + PAYLOAD_PADDING_WORDS * 4;
-        let mapped = |buffer: &wgpu::Buffer, bytes: usize| {
-            buffer
-                .slice(..bytes as u64)
-                .get_mapped_range_mut()
-                .map_err(|error| GpuError::Device(error.to_string()))
+    /// Prepares slot 0's shader-read buffers for `Queue::write_buffer`.
+    fn prepare_queue_write(&mut self) -> Result<(), GpuError> {
+        if let Some(slot_idx) = self.direct_slot.take() {
+            if let Some(words) = self
+                .uploads
+                .slot_payload_words(slot_idx, self.assembler.payload_len())
+            {
+                self.assembler.adopt_payload(words);
+            }
+        }
+        let needed_words = self.assembler.payload_padded_len();
+        self.uploads.prepare_queue_write(
+            &self.device,
+            DequantTarget {
+                stage: &self.pipelines.dequant,
+                pyramid: &self.pyramid,
+                params: &self.dequant_params,
+                dirty_ballots: &self.dirty_ballots,
+                quad: quad_bind(self.quad_dequant.as_ref(), self.fast.as_ref()),
+            },
+            needed_words,
+            MIN_PAYLOAD_WORDS,
+        )
+    }
+
+    /// Writes the dequant worklist, padded payload, and (when concealing) block
+    /// table into an upload slot (directly into primary buffers on UMA, or into
+    /// a persistent staging ring slot on discrete GPUs).
+    fn upload_mapped(
+        &mut self,
+        allow_ring: bool,
+        conceal: bool,
+    ) -> Result<PreparedUpload, GpuError> {
+        if let Some(slot_idx) = self.direct_slot {
+            let table: &[u8] = if conceal {
+                bytemuck::cast_slice(self.assembler.block_offsets())
+            } else {
+                &[]
+            };
+            let work_bytes = (self.work_words * 4) as u64;
+            let mut tile_ranges = [(0u64, 0u64); 8];
+            let mut tile_range_count = 0usize;
+            if let Some(fast) = &self.fast {
+                if !matches!(fast.tile_upload, TileUploadSource::None) {
+                    for &(_, dst_off, len) in &fast.tile_copies {
+                        if len > 0 && tile_range_count < tile_ranges.len() {
+                            tile_ranges[tile_range_count] = (dst_off, len);
+                            tile_range_count += 1;
+                        }
+                    }
+                }
+            }
+            return self.uploads.write_direct_uma_slot(
+                slot_idx,
+                table,
+                work_bytes,
+                &tile_ranges[..tile_range_count],
+                self.assembler.payload_len(),
+                PAYLOAD_PADDING_WORDS,
+            );
+        }
+        let table_capacity_bytes = self.table_capacity_bytes();
+        let base_work_capacity_bytes = self.dequant_work_capacity_bytes();
+        let tile_capacity_bytes = self.tile_capacity_bytes();
+        let work: &[u8] = bytemuck::cast_slice(&self.work_scratch[..self.work_words]);
+        let (block_offsets, padded) = self.assembler.padded_payload();
+        let needed_words = padded.len();
+        let table: &[u8] = if conceal {
+            bytemuck::cast_slice(block_offsets)
+        } else {
+            &[]
         };
-        mapped(&self.block_offsets, table.len())?
-            .slice(..)
-            .copy_from_slice(table);
-        let mut view = mapped(&self.payload, padded)?;
-        view.slice(..payload.len()).copy_from_slice(payload);
-        view.slice(payload.len()..).fill(0);
-        Ok(())
+        let payload: &[u8] = bytemuck::cast_slice(padded);
+        let dequant = DequantTarget {
+            stage: &self.pipelines.dequant,
+            pyramid: &self.pyramid,
+            params: &self.dequant_params,
+            dirty_ballots: &self.dirty_ballots,
+            quad: quad_bind(self.quad_dequant.as_ref(), self.fast.as_ref()),
+        };
+        if let Some(slot_idx) = self.uploads.prepare_uma_mapped_slot(
+            &self.device,
+            &self.queue,
+            self.turns.as_deref(),
+            dequant,
+            table_capacity_bytes,
+            base_work_capacity_bytes,
+            tile_capacity_bytes,
+            needed_words,
+            MIN_PAYLOAD_WORDS,
+            allow_ring,
+        )? {
+            let slot_gen = self.uploads.slot(slot_idx).storage_generation;
+            let mut full_ranges = [(0u64, 0u64, 0u64); 2];
+            let (tiles, tile_ranges) =
+                resolve_uma_slot_tiles(self.fast.as_mut(), slot_idx, slot_gen, &mut full_ranges);
+            return self.uploads.finish_uma_mapped_slot(
+                slot_idx,
+                &self.device,
+                table,
+                work,
+                tiles,
+                tile_ranges,
+                payload,
+            );
+        }
+        let (tiles, next_gpu_full): (&[u8], Option<bool>) = if let Some(fast) = self.fast.as_ref() {
+            match fast.frame_tile_mode {
+                FrameTileMode::Full if !fast.gpu_full => {
+                    (bytemuck::cast_slice(&fast.full_words), Some(true))
+                }
+                FrameTileMode::Sparse => (fast.pending_tile_bytes(), Some(false)),
+                _ => (&[][..], None),
+            }
+        } else {
+            (&[][..], None)
+        };
+        let dequant = DequantTarget {
+            stage: &self.pipelines.dequant,
+            pyramid: &self.pyramid,
+            params: &self.dequant_params,
+            dirty_ballots: &self.dirty_ballots,
+            quad: quad_bind(self.quad_dequant.as_ref(), self.fast.as_ref()),
+        };
+        let prepared = self.uploads.write_staging_mapped(
+            &self.device,
+            dequant,
+            FrameUpload {
+                table,
+                work,
+                payload,
+                tiles,
+                table_capacity_bytes,
+                base_work_capacity_bytes,
+                needed_words,
+                min_payload_words: MIN_PAYLOAD_WORDS,
+            },
+            allow_ring,
+        )?;
+        if let (Some(fast), Some(gpu_full)) = (self.fast.as_mut(), next_gpu_full) {
+            fast.gpu_full = gpu_full;
+        }
+        Ok(prepared)
     }
 
-    /// Uploads the block table and the payload of the assembled frame through
-    /// the queue, for `record_rgb`, which does not wait for its frame and so
-    /// cannot map the upload buffer.
-    fn upload(&self) {
-        let frame = self.assembler.frame();
-        self.queue.write_buffer(
-            &self.block_offsets,
-            0,
-            bytemuck::cast_slice(frame.block_offsets()),
-        );
+    /// Writes the frame directly into UMA slot 0 for `record_assembled` when
+    /// it is already mapped, returning `None` when `queue.write_buffer`
+    /// should be used instead.
+    fn try_write_uma_for_record(
+        &mut self,
+        conceal: bool,
+    ) -> Result<Option<PreparedUpload>, GpuError> {
+        if !self.uploads.is_shared() {
+            return Ok(None);
+        }
+        let (block_offsets, padded) = self.assembler.padded_payload();
+        let needed_words = padded.len();
+        let table: &[u8] = if conceal {
+            bytemuck::cast_slice(block_offsets)
+        } else {
+            &[]
+        };
+        let work: &[u8] = bytemuck::cast_slice(&self.work_scratch[..self.work_words]);
+        let payload: &[u8] = bytemuck::cast_slice(padded);
+        let dequant = DequantTarget {
+            stage: &self.pipelines.dequant,
+            pyramid: &self.pyramid,
+            params: &self.dequant_params,
+            dirty_ballots: &self.dirty_ballots,
+            quad: quad_bind(self.quad_dequant.as_ref(), self.fast.as_ref()),
+        };
+        let Some(slot_idx) = self.uploads.prepare_uma_record_slot(
+            &self.device,
+            dequant,
+            needed_words,
+            MIN_PAYLOAD_WORDS,
+        )?
+        else {
+            return Ok(None);
+        };
+        let slot_gen = self.uploads.slot(slot_idx).storage_generation;
+        let mut full_ranges = [(0u64, 0u64, 0u64); 2];
+        let (tiles, tile_ranges) =
+            resolve_uma_slot_tiles(self.fast.as_mut(), slot_idx, slot_gen, &mut full_ranges);
+        self.uploads
+            .finish_uma_mapped_slot(
+                slot_idx,
+                &self.device,
+                table,
+                work,
+                tiles,
+                tile_ranges,
+                payload,
+            )
+            .map(Some)
+    }
 
-        let payload = frame.payload();
-        self.queue
-            .write_buffer(&self.payload, 0, bytemuck::cast_slice(payload));
+    /// Records staging-to-primary and staged tile-id copies onto `encoder`.
+    fn encode_staging_copies(&self, encoder: &mut wgpu::CommandEncoder, prepared: PreparedUpload) {
+        if prepared.copy_primary {
+            if let Some(staging) = self.uploads.staging_buffer(prepared.slot_index) {
+                let slot = self.uploads.slot(prepared.slot_index);
+                let work_start = self.table_capacity_bytes();
+                let payload_start = work_start + self.dequant_work_capacity_bytes();
+                if prepared.table_bytes > 0 {
+                    encoder.copy_buffer_to_buffer(
+                        staging,
+                        0,
+                        slot.block_offsets_buffer(),
+                        0,
+                        prepared.table_bytes,
+                    );
+                }
+                if prepared.work_bytes > 0 {
+                    encoder.copy_buffer_to_buffer(
+                        staging,
+                        work_start,
+                        slot.storage_buffer(),
+                        0,
+                        prepared.work_bytes,
+                    );
+                }
+                encoder.copy_buffer_to_buffer(
+                    staging,
+                    payload_start,
+                    slot.storage_buffer(),
+                    slot.payload_offset,
+                    prepared.payload_bytes,
+                );
+            }
+        }
+        if prepared.copy_tiles {
+            if let Some(fast) = &self.fast {
+                let src = match self.uploads.staging_buffer(prepared.slot_index) {
+                    Some(staging) => staging,
+                    None => self.uploads.slot(prepared.slot_index).storage_buffer(),
+                };
+                for &(src_off, dst_off, len) in &fast.tile_copies {
+                    encoder.copy_buffer_to_buffer(
+                        src,
+                        prepared.tile_src_offset + src_off,
+                        &fast.tile_ids,
+                        dst_off,
+                        len,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Uploads the dequant worklist, padded payload, tile ids, and (when concealing)
+    /// block table through the queue, when `TimedUpload::QueueWrite` or `record_*`
+    /// runs on a non-mapped slot.
+    fn upload(&mut self, conceal: bool) -> Result<(), GpuError> {
+        let (block_offsets, padded) = self.assembler.padded_payload();
+        let slot = self.uploads.primary_slot();
+        if conceal {
+            self.queue.write_buffer(
+                slot.block_offsets_buffer(),
+                0,
+                bytemuck::cast_slice(block_offsets),
+            );
+        }
         self.queue.write_buffer(
-            &self.payload,
-            payload.len() as u64 * 4,
-            bytemuck::cast_slice(&[0u32; PAYLOAD_PADDING_WORDS]),
+            slot.storage_buffer(),
+            0,
+            bytemuck::cast_slice(&self.work_scratch[..self.work_words]),
         );
+        self.queue.write_buffer(
+            slot.storage_buffer(),
+            slot.payload_offset,
+            bytemuck::cast_slice(padded),
+        );
+        if let Some(fast) = self.fast.as_mut() {
+            match fast.frame_tile_mode {
+                FrameTileMode::None | FrameTileMode::Empty => {}
+                FrameTileMode::Full => {
+                    if !fast.gpu_full {
+                        let bytes: &[u8] = bytemuck::cast_slice(&fast.full_words);
+                        if fast.base_words_len > 0 {
+                            self.queue.write_buffer(
+                                &fast.tile_ids,
+                                0,
+                                &bytes[..fast.base_words_len * 4],
+                            );
+                        }
+                        if fast.full_l0_border_count > 0 {
+                            let off = fast.l0_masked_region.offset;
+                            let s = off as usize;
+                            let l = fast.full_l0_border_count as usize * 4;
+                            self.queue
+                                .write_buffer(&fast.tile_ids, off, &bytes[s..s + l]);
+                        }
+                        fast.gpu_full = true;
+                    }
+                }
+                FrameTileMode::Sparse => {
+                    let bytes: &[u8] = bytemuck::cast_slice(&fast.scratch_words);
+                    for &(src_off, dst_off, len) in &fast.tile_copies {
+                        let s = src_off as usize;
+                        let l = len as usize;
+                        self.queue
+                            .write_buffer(&fast.tile_ids, dst_off, &bytes[s..s + l]);
+                    }
+                    fast.gpu_full = false;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Where the planes are in the packed buffer, Y, Cb and Cr.
@@ -1982,6 +4232,51 @@ impl Decoder {
                 stride: self.buffers.packed_strides[i] as usize * 4,
             }
         })
+    }
+}
+
+fn resolve_uma_slot_tiles<'a>(
+    fast: Option<&'a mut FastTiles>,
+    slot_idx: usize,
+    slot_gen: u64,
+    full_ranges: &'a mut [(u64, u64, u64); 2],
+) -> (&'a [u8], &'a [(u64, u64, u64)]) {
+    let Some(fast) = fast else {
+        return (&[][..], &[][..]);
+    };
+    match fast.frame_tile_mode {
+        FrameTileMode::None | FrameTileMode::Empty => (&[][..], &[][..]),
+        FrameTileMode::Full => {
+            if fast.is_slot_full(slot_idx, slot_gen) {
+                (&[][..], &[][..])
+            } else {
+                let mut count = 0usize;
+                if fast.base_words_len > 0 {
+                    full_ranges[count] = (0, 0, fast.base_words_len as u64 * 4);
+                    count += 1;
+                }
+                if fast.full_l0_border_count > 0 {
+                    full_ranges[count] = (
+                        fast.l0_masked_region.offset,
+                        fast.l0_masked_region.offset,
+                        u64::from(fast.full_l0_border_count) * 4,
+                    );
+                    count += 1;
+                }
+                fast.mark_slot_full(slot_idx, slot_gen);
+                (
+                    bytemuck::cast_slice(&fast.full_words),
+                    &full_ranges[..count],
+                )
+            }
+        }
+        FrameTileMode::Sparse => {
+            fast.clear_slot_full(slot_idx);
+            (
+                bytemuck::cast_slice(&fast.scratch_words),
+                fast.tile_copies.as_slice(),
+            )
+        }
     }
 }
 
@@ -2062,7 +4357,10 @@ impl std::fmt::Debug for Decoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Decoder")
             .field("layout", self.assembler.layout())
-            .field("payload_capacity_words", &self.payload_capacity_words)
+            .field(
+                "payload_capacity_words",
+                &self.uploads.primary_slot().payload_capacity_words,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -2074,16 +4372,15 @@ impl Drop for Decoder {
     /// collector: about 140 MiB for a 4K decoder. Work already submitted keeps
     /// its buffers until it is done.
     fn drop(&mut self) {
-        let mut buffers = vec![
-            &self.payload,
-            &self.block_offsets,
-            &self.pyramid,
-            &self.packed,
-        ];
-        buffers.extend(&self.readback);
-        if let Some(upload) = &self.upload {
-            buffers.push(&upload.buffer);
+        self.uploads.destroy_all();
+        let mut buffers = vec![&self.dirty_ballots, &self.pyramid, &self.packed];
+        if let Some(fast) = &self.fast {
+            buffers.push(&fast.quads_f16);
+            buffers.push(&fast.quads_f32);
+            buffers.push(&fast.quad_dirty_ballots);
         }
+        buffers.extend(&self.ll_f16);
+        buffers.extend(&self.readback);
         if let Some(color) = &self.color {
             buffers.push(&color.rgba);
             buffers.extend(&color.readback);
@@ -2097,50 +4394,6 @@ impl Drop for Decoder {
     }
 }
 
-/// The size in bytes of a payload buffer that holds `needed_words` words on a
-/// device whose buffers can be at most `limit_bytes` large, or `None` if even
-/// the exact size is too much.
-///
-/// The size is rounded up to a power of two, so that a stream of slowly
-/// growing frames does not reallocate every time, but never beyond the limit.
-fn payload_capacity_bytes(needed_words: usize, limit_bytes: u64) -> Option<u64> {
-    let limit = limit_bytes & !3;
-    let needed = needed_words as u64 * 4;
-    if needed > limit {
-        return None;
-    }
-    let rounded = needed_words.next_power_of_two().max(MIN_PAYLOAD_WORDS) as u64 * 4;
-    Some(rounded.min(limit))
-}
-
-/// The usage of the buffers the shaders read a frame from: written through
-/// the queue, or with `shared_uploads` also mapped by the CPU (decision D53).
-fn frame_buffer_usage(shared_uploads: bool) -> wgpu::BufferUsages {
-    let mut usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-    usage.set(wgpu::BufferUsages::MAP_WRITE, shared_uploads);
-    usage
-}
-
-fn dequant_bind_group(
-    device: &wgpu::Device,
-    stage: &Stage,
-    payload: &wgpu::Buffer,
-    block_offsets: &wgpu::Buffer,
-    pyramid: &wgpu::Buffer,
-    params: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("dequant"),
-        layout: &stage.layout,
-        entries: &[
-            entry(0, payload),
-            entry(1, block_offsets),
-            entry(2, pyramid),
-            entry(3, params),
-        ],
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use wgpu::util::DeviceExt;
@@ -2148,31 +4401,37 @@ mod tests {
     use super::*;
     use crate::gpu::context::test_context;
 
-    /// Runs `to_unorm8` of `idwt.wgsl`, the rounding of the last level, on
-    /// `values` on the GPU and returns the 8-bit levels. The function is cut out
-    /// of the shader's source, so the test runs exactly the code the decoder runs.
-    fn to_unorm8_on_gpu(context: &GpuContext, values: &[f32]) -> Vec<u8> {
-        let source = super::super::shader_sources::IDWT;
-        let start = source.find("fn to_unorm8").expect("to_unorm8 in idwt.wgsl");
+    /// Runs `fn_name` (`to_unorm8`) cut out of `source` on
+    /// `values` on the GPU and returns the rounded float levels.
+    fn quantise_on_gpu(
+        context: &GpuContext,
+        source: &str,
+        fn_name: &str,
+        values: &[f32],
+    ) -> Vec<f32> {
+        let needle = format!("fn {fn_name}");
+        let start = source
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{needle} in shader"));
         // The function ends with the first line that starts with a brace; "\n}"
         // finds it whatever the line endings.
-        let end = start + source[start..].find("\n}").expect("end of to_unorm8") + 2;
+        let end = start + source[start..].find("\n}").expect("end of function") + 2;
         let shader = format!(
             "@group(0) @binding(0) var<storage, read_write> data: array<f32>;\n{}\n\
              @compute @workgroup_size(64)\n\
              fn main(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
-                 if (id.x < arrayLength(&data)) {{ data[id.x] = to_unorm8(data[id.x]); }}\n\
+                 if (id.x < arrayLength(&data)) {{ data[id.x] = {fn_name}(data[id.x]); }}\n\
              }}\n",
             &source[start..end]
         );
 
         let device = context.device();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("to_unorm8 test"),
+            label: Some(fn_name),
             source: wgpu::ShaderSource::Wgsl(shader.into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("to_unorm8 test"),
+            label: Some(fn_name),
             layout: None,
             module: &module,
             entry_point: Some("main"),
@@ -2192,7 +4451,7 @@ mod tests {
             mapped_at_creation: false,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("to_unorm8 test"),
+            label: Some(fn_name),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[entry(0, &data)],
         });
@@ -2212,9 +4471,22 @@ mod tests {
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("poll");
-        let levels: Vec<f32> =
-            bytemuck::cast_slice(&slice.get_mapped_range().expect("range")).to_vec();
-        levels.iter().map(|&level| level as u8).collect()
+        bytemuck::cast_slice(&slice.get_mapped_range().expect("range")).to_vec()
+    }
+
+    /// Runs `to_unorm8` of `idwt.wgsl`, the rounding of the last level, on
+    /// `values` on the GPU and returns the 8-bit levels. The function is cut out
+    /// of the shader's source, so the test runs exactly the code the decoder runs.
+    fn to_unorm8_on_gpu(context: &GpuContext, values: &[f32]) -> Vec<u8> {
+        quantise_on_gpu(
+            context,
+            super::super::shader_sources::IDWT,
+            "to_unorm8",
+            values,
+        )
+        .iter()
+        .map(|&level| level as u8)
+        .collect()
     }
 
     /// A frame without blocks: all coefficients zero, every sample mid-grey.
@@ -2278,18 +4550,22 @@ mod tests {
         };
         let mut decoder =
             Decoder::new(context, 64, 32, ChromaSubsampling::Yuv420).expect("decoder");
-        assert_eq!(decoder.shared_uploads, context.shares_uploads());
+        assert_eq!(decoder.uploads.is_shared(), context.shares_uploads());
         decoder
             .decode(&empty_frame(64, 32, ChromaSubsampling::Yuv420))
             .expect("decode");
-        // No upload buffer and so no copies from it, or the buffer.
-        assert_eq!(decoder.upload.is_none(), context.shares_uploads());
-        let usage = decoder.payload.usage();
+        // No staging buffer on UMA, and a persistent staging slot on discrete GPUs.
         assert_eq!(
-            usage.contains(wgpu::BufferUsages::MAP_WRITE),
+            matches!(decoder.uploads, DecoderUploads::Uma { .. }),
             context.shares_uploads()
         );
-        assert_eq!(usage, decoder.block_offsets.usage());
+        let slot = decoder.uploads.primary_slot();
+        let usage = slot.storage_buffer().usage();
+        assert_eq!(
+            usage.contains(wgpu::BufferUsages::MAP_WRITE),
+            context.shares_uploads() && context.cached_uma().is_none()
+        );
+        assert_eq!(usage, slot.block_offsets_buffer().usage());
     }
 
     #[test]
@@ -2325,7 +4601,7 @@ mod tests {
         };
         let fill = |textures: &[wgpu::Texture; 3], view: &wgpu::TextureViewDescriptor| {
             let views = textures.each_ref().map(|texture| texture.create_view(view));
-            decoder.plane_fill(views.each_ref())
+            decoder.plane_fill(views.each_ref()).expect("plane_fill")
         };
         let plain = wgpu::TextureViewDescriptor::default();
         assert!(matches!(
@@ -2338,7 +4614,7 @@ mod tests {
         }
         // In 4:2:0 the planes end at levels 1 and 0, the last two of five.
         match fill(&textures([store; 3]), &plain) {
-            PlaneFill::Store(bind_groups) => assert_eq!(
+            PlaneFill::Store { bind_groups, .. } => assert_eq!(
                 bind_groups.iter().map(Option::is_some).collect::<Vec<_>>(),
                 [false, false, false, true, true]
             ),
@@ -2389,11 +4665,11 @@ mod tests {
                 .queue
                 .write_buffer(&decoder.packed, 0, &vec![0xA5; size]);
             decoder
-                .assemble_complete(&empty_frame(width, height, chroma))
+                .assemble_complete(&empty_frame(width, height, chroma), true)
                 .unwrap();
             let mut packed = Vec::new();
             decoder
-                .run_gpu(None, Read::Yuv, false, Duration::ZERO, &mut |bytes| {
+                .run_gpu(None, Read::Yuv, None, false, Duration::ZERO, &mut |bytes| {
                     packed = bytes.to_vec();
                 })
                 .unwrap();
@@ -2437,7 +4713,7 @@ mod tests {
         let chroma = ChromaSubsampling::Yuv420;
         let mut decoder = Decoder::new(&context, 64, 32, chroma).unwrap();
         decoder
-            .assemble_complete(&empty_frame(64, 32, chroma))
+            .assemble_complete(&empty_frame(64, 32, chroma), true)
             .unwrap();
 
         // As the callback of a device lost while the frame is on the GPU
@@ -2448,9 +4724,16 @@ mod tests {
         for read in [Read::Yuv, Read::Rgb] {
             let color = (read == Read::Rgb).then(ColorParams::default);
             decoder
-                .run_gpu_on_device(color.as_ref(), read, false, Duration::ZERO, &mut |_| {
-                    handed_out += 1;
-                })
+                .run_gpu_on_device(
+                    color.as_ref(),
+                    read,
+                    None,
+                    false,
+                    Duration::ZERO,
+                    &mut |_| {
+                        handed_out += 1;
+                    },
+                )
                 .expect("the work itself succeeds");
         }
         assert_eq!(handed_out, 0);
@@ -2488,41 +4771,54 @@ mod tests {
 
     #[test]
     fn the_payload_buffer_grows_by_doubling_but_never_past_the_limit() {
+        use super::super::resources::payload_capacity_bytes;
         const MIB: u64 = 1024 * 1024;
 
         // Small frames get the minimum, then powers of two.
         assert_eq!(
-            payload_capacity_bytes(10, 128 * MIB),
+            payload_capacity_bytes(10, MIN_PAYLOAD_WORDS, 128 * MIB),
             Some(MIN_PAYLOAD_WORDS as u64 * 4)
         );
-        assert_eq!(payload_capacity_bytes(20_000, 128 * MIB), Some(32_768 * 4));
+        assert_eq!(
+            payload_capacity_bytes(20_000, MIN_PAYLOAD_WORDS, 128 * MIB),
+            Some(32_768 * 4)
+        );
 
         // A payload that fits the limit but whose power of two does not gets
         // exactly its size.
         let needed_words = (70 * MIB / 4) as usize;
         assert_eq!(
-            payload_capacity_bytes(needed_words, 100 * MIB),
+            payload_capacity_bytes(needed_words, MIN_PAYLOAD_WORDS, 100 * MIB),
             Some(100 * MIB)
         );
         // A limit that is not a multiple of four is rounded down to whole words.
         assert_eq!(
-            payload_capacity_bytes(needed_words, 100 * MIB + 3),
+            payload_capacity_bytes(needed_words, MIN_PAYLOAD_WORDS, 100 * MIB + 3),
             Some(100 * MIB)
         );
 
         // About 200 MiB, a 4K frame of blocks of the largest size the format
         // allows, does not fit the WebGPU default of 128 MiB but fits a larger limit.
         let huge_words = (12_429u64 * 4095) as usize;
-        assert_eq!(payload_capacity_bytes(huge_words, 128 * MIB), None);
         assert_eq!(
-            payload_capacity_bytes(huge_words, 4095 * MIB),
+            payload_capacity_bytes(huge_words, MIN_PAYLOAD_WORDS, 128 * MIB),
+            None
+        );
+        assert_eq!(
+            payload_capacity_bytes(huge_words, MIN_PAYLOAD_WORDS, 4095 * MIB),
             Some(256 * MIB)
         );
 
         // Exactly the limit fits, one word more does not.
         let words = (128 * MIB / 4) as usize;
-        assert_eq!(payload_capacity_bytes(words, 128 * MIB), Some(128 * MIB));
-        assert_eq!(payload_capacity_bytes(words + 1, 128 * MIB), None);
+        assert_eq!(
+            payload_capacity_bytes(words, MIN_PAYLOAD_WORDS, 128 * MIB),
+            Some(128 * MIB)
+        );
+        assert_eq!(
+            payload_capacity_bytes(words + 1, MIN_PAYLOAD_WORDS, 128 * MIB),
+            None
+        );
     }
 
     #[test]
@@ -2551,5 +4847,1059 @@ mod tests {
         assert!(ties >= 40, "only {ties} exact ties");
 
         assert_eq!(to_unorm8_on_gpu(context, &values), expected);
+    }
+
+    #[test]
+    fn an_even_frame_uses_the_texture_inverse() {
+        let Some(context) = test_context() else {
+            return;
+        };
+        if !context.subgroup_quads() {
+            return;
+        }
+
+        let even = Decoder::new(context, 64, 64, ChromaSubsampling::Yuv420).expect("64x64");
+        assert_eq!(even.texture_idwt, !context.supports_f16());
+        let odd = Decoder::new(context, 160, 128, ChromaSubsampling::Yuv420).expect("160x128");
+        assert!(!odd.texture_idwt);
+        // 4K bands are even and the atlas fits a normal device limit.
+        let _large =
+            Decoder::new(context, 3840, 2160, ChromaSubsampling::Yuv420).expect("3840x2160");
+        assert_eq!(_large.texture_idwt, !context.supports_f16());
+
+        let width = 256u32;
+        let height = 128u32;
+        let mut encoder = crate::encode::Encoder::new(
+            width,
+            height,
+            ChromaSubsampling::Yuv420,
+            crate::encode::Signalling::default(),
+        )
+        .expect("encoder");
+        let y: Vec<u8> = (0..height)
+            .flat_map(|row| {
+                (0..width).map(move |col| {
+                    let ramp = (col * 255 / (width - 1)) as u8;
+                    let speck = ((col.wrapping_mul(13) ^ row.wrapping_mul(7)) & 31) as u8;
+                    ramp.wrapping_add(speck)
+                })
+            })
+            .collect();
+        let chroma = vec![128u8; (width as usize / 2) * (height as usize / 2)];
+        let packet = encoder
+            .encode([&y, &chroma, &chroma], 4_000_000)
+            .expect("encode");
+
+        let mut assembler = FrameAssembler::new(
+            FrameLayout::new(width, height, ChromaSubsampling::Yuv420).expect("layout"),
+        );
+        assembler.push_packet(&packet).expect("packet");
+        let cpu_frame = crate::cpu::decode_frame(&assembler.frame()).expect("cpu");
+
+        let mut decoder =
+            Decoder::new(context, width, height, ChromaSubsampling::Yuv420).expect("decoder");
+        let textures = Component::ALL.map(|component| {
+            decoder
+                .create_plane_texture(component)
+                .expect("plane texture")
+        });
+        let views = textures
+            .each_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+        decoder.push_packet(&packet).expect("push");
+        decoder
+            .decode_assembled_to_plane_textures(views.each_ref())
+            .expect("8-bit plane decode");
+
+        for (component, texture) in Component::ALL.into_iter().zip(&textures) {
+            let gpu = read_r8(context, texture);
+            let cpu8 = cpu_frame.planes[component.index()].to_unorm8();
+            let max_diff = gpu
+                .iter()
+                .zip(&cpu8)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 2,
+                "{component:?} texture inverse 8-bit max_diff={max_diff}"
+            );
+        }
+
+        let gpu8 = decoder.decode(&packet).expect("8-bit");
+        for (i, plane) in gpu8.planes.iter().enumerate() {
+            let cpu8 = cpu_frame.planes[i].to_unorm8();
+            let max_diff = plane
+                .data
+                .iter()
+                .zip(&cpu8)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(max_diff <= 1, "plane {i} 8-bit max_diff={max_diff}");
+        }
+    }
+
+    #[test]
+    fn total_work_capacity_covers_l0_masked_region_on_uma_ring_slots() {
+        let Some(context) = test_context() else {
+            return;
+        };
+        if !context.subgroup_quads() || context.supports_f16() {
+            return;
+        }
+
+        let width = 256u32;
+        let height = 128u32;
+        let mut encoder = crate::encode::Encoder::new(
+            width,
+            height,
+            ChromaSubsampling::Yuv420,
+            crate::encode::Signalling::default(),
+        )
+        .expect("encoder");
+        let y: Vec<u8> = (0..height)
+            .flat_map(|row| {
+                (0..width).map(move |col| {
+                    let ramp = (col * 255 / (width - 1)) as u8;
+                    let speck = ((col.wrapping_mul(13) ^ row.wrapping_mul(7)) & 31) as u8;
+                    ramp.wrapping_add(speck)
+                })
+            })
+            .collect();
+        let chroma = vec![128u8; (width as usize / 2) * (height as usize / 2)];
+        let packet = encoder
+            .encode([&y, &chroma, &chroma], 4_000_000)
+            .expect("encode");
+        let packet2 = encoder
+            .encode([&y, &chroma, &chroma], 4_000_000)
+            .expect("encode 2");
+        let packet3 = encoder
+            .encode([&y, &chroma, &chroma], 4_000_000)
+            .expect("encode 3");
+
+        let truncate_last_block = |pkt: &[u8]| -> usize {
+            let mut pos = 8usize;
+            let mut last_block_start = 8usize;
+            while pos + 8 <= pkt.len() {
+                let words = usize::from(u16::from_le_bytes([pkt[pos + 2], pkt[pos + 3]]) & 0xfff);
+                assert!(words > 0 && pos + words * 4 <= pkt.len());
+                last_block_start = pos;
+                pos += words * 4;
+            }
+            assert_eq!(pos, pkt.len());
+            last_block_start
+        };
+        let partial_packet = &packet[..truncate_last_block(&packet)];
+        let partial_packet2 = &packet2[..truncate_last_block(&packet2)];
+        let partial_packet3 = &packet3[..truncate_last_block(&packet3)];
+
+        let mut decoder =
+            Decoder::new(context, width, height, ChromaSubsampling::Yuv420).expect("decoder");
+        assert!(decoder.texture_idwt);
+
+        // 1. Capacity must cover the full `tile_ids` buffer including `l0_masked_region`.
+        let fast = decoder.fast.as_ref().expect("fast tiles");
+        let l0_masked_end = fast.l0_masked_region.offset + fast.l0_masked_region.size;
+        let work_cap = decoder.total_work_capacity_bytes();
+        let base_work_cap = decoder.dequant_work_capacity_bytes();
+        let tile_cap = decoder.tile_capacity_bytes();
+        assert!(
+            work_cap >= base_work_cap + l0_masked_end,
+            "total_work_capacity_bytes ({work_cap}) < dequant_work ({base_work_cap}) + l0_masked_end ({l0_masked_end})"
+        );
+        assert!(work_cap >= base_work_cap + tile_cap);
+
+        // 2. Construct an upload slot sized with `base_work_cap` and `tile_cap`
+        // and verify `tiles_offset` is aligned and `payload_offset` covers
+        // the staged `l0_masked_region` tile IDs without overlapping `payload`.
+        decoder.push_packet(partial_packet).expect("push partial");
+        decoder.prepare_dequant_work(true, false, false);
+        decoder.prepare_fast_tiles(FastTargetKind::Packed, false, false);
+        let fast = decoder.fast.as_ref().expect("fast tiles");
+        assert!(fast.l0_masked_count > 0, "expected masked L0 tiles");
+        let tiles = fast.pending_tile_bytes().to_vec();
+        assert!(
+            !tiles.is_empty(),
+            "expected staged tile bytes for masked L0 frame"
+        );
+        let work: Vec<u8> =
+            bytemuck::cast_slice(&decoder.work_scratch[..decoder.work_words]).to_vec();
+        let table_cap = decoder.table_capacity_bytes();
+        let (_, padded) = decoder.assembler.padded_payload();
+        let payload: Vec<u8> = bytemuck::cast_slice(padded).to_vec();
+        let needed_words = padded.len();
+        let shared = context.shares_uploads();
+        let mut uma_slot = super::super::resources::UmaSlot::new(
+            decoder.device(),
+            DequantTarget {
+                stage: &decoder.pipelines.dequant,
+                pyramid: &decoder.pyramid,
+                params: &decoder.dequant_params,
+                dirty_ballots: &decoder.dirty_ballots,
+                quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+            },
+            table_cap,
+            base_work_cap,
+            tile_cap,
+            MIN_PAYLOAD_WORDS,
+            shared,
+            None,
+        )
+        .expect("uma slot");
+        uma_slot
+            .ensure_payload_capacity(
+                decoder.device(),
+                DequantTarget {
+                    stage: &decoder.pipelines.dequant,
+                    pyramid: &decoder.pyramid,
+                    params: &decoder.dequant_params,
+                    dirty_ballots: &decoder.dirty_ballots,
+                    quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+                },
+                needed_words,
+                MIN_PAYLOAD_WORDS,
+                shared,
+                shared,
+                None,
+            )
+            .expect("uma payload capacity");
+        assert_eq!(
+            uma_slot.tiles_offset
+                % u64::from(
+                    decoder
+                        .device()
+                        .limits()
+                        .min_storage_buffer_offset_alignment
+                        .max(16)
+                ),
+            0
+        );
+        assert!(
+            uma_slot.tiles_offset + tiles.len() as u64 <= uma_slot.payload_offset,
+            "tiles ({} + {}) overlap payload_offset ({})",
+            uma_slot.tiles_offset,
+            tiles.len(),
+            uma_slot.payload_offset
+        );
+        if shared {
+            let slot_tiles_offset = uma_slot.tiles_offset;
+            super::super::resources::write_uma_slot(
+                &mut uma_slot,
+                &[],
+                &work,
+                slot_tiles_offset,
+                &tiles,
+                &payload,
+            )
+            .expect("write_uma_slot");
+            uma_slot.storage_buffer().unmap();
+            uma_slot.tracker.mark_unmapped();
+        } else {
+            let payload_cap_bytes = uma_slot.payload_capacity_words as u64 * 4;
+            let tile_src_offset = table_cap + base_work_cap + payload_cap_bytes;
+            let cap = tile_src_offset + tiles.len() as u64;
+            let staging = super::super::resources::StagingSlot::new(decoder.device(), cap)
+                .expect("staging slot");
+            super::super::resources::write_staging_slot(
+                &staging,
+                table_cap,
+                base_work_cap,
+                tile_src_offset,
+                &[],
+                &work,
+                &payload,
+                &tiles,
+            )
+            .expect("write_staging_slot");
+            staging.buffer.unmap();
+            staging.buffer.destroy();
+        }
+        uma_slot.storage_buffer().destroy();
+        uma_slot.block_offsets_buffer().destroy();
+
+        // 3. Submit consecutive frames (full then masked) via `submit_assembled_to_plane_textures`
+        // so ring slot allocation + GPU execution on masked L0 YUV420 are exercised end-to-end.
+        decoder.clear();
+        let textures = Component::ALL.map(|component| {
+            decoder
+                .create_plane_texture(component)
+                .expect("plane texture")
+        });
+        let views = textures
+            .each_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+        decoder.push_packet(&packet).expect("push full");
+        decoder
+            .submit_assembled_to_plane_textures(views.each_ref())
+            .expect("submit full");
+        decoder
+            .push_packet(partial_packet2)
+            .expect("push partial 1");
+        decoder
+            .submit_assembled_to_plane_textures(views.each_ref())
+            .expect("submit partial 1");
+        decoder
+            .push_packet(partial_packet3)
+            .expect("push partial 2");
+        decoder
+            .submit_assembled_to_plane_textures(views.each_ref())
+            .expect("submit partial 2");
+        decoder
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+
+        let mut assembler = FrameAssembler::new(
+            FrameLayout::new(width, height, ChromaSubsampling::Yuv420).expect("layout"),
+        );
+        assembler.push_packet(partial_packet3).expect("cpu partial");
+        let cpu_frame = crate::cpu::decode_frame(&assembler.frame()).expect("cpu decode");
+        for (component, texture) in Component::ALL.into_iter().zip(&textures) {
+            let gpu = read_r8(context, texture);
+            let cpu = cpu_frame.planes[component.index()].to_unorm8();
+            let max_diff = gpu
+                .iter()
+                .zip(&cpu)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 2,
+                "{component:?} masked L0 8-bit max_diff={max_diff}"
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockCachedUmaBuffer {
+        buffer: wgpu::Buffer,
+        words: Vec<u32>,
+        queue: wgpu::Queue,
+    }
+
+    impl super::super::resources::CachedUmaBuffer for MockCachedUmaBuffer {
+        fn buffer(&self) -> &wgpu::Buffer {
+            &self.buffer
+        }
+
+        fn as_bytes(&self) -> &[u8] {
+            bytemuck::cast_slice(&self.words)
+        }
+
+        fn as_mut_bytes(&mut self) -> &mut [u8] {
+            bytemuck::cast_slice_mut(&mut self.words)
+        }
+
+        fn flush_ranges(&self, ranges: &[(u64, u64)]) -> Result<(), GpuError> {
+            let bytes = bytemuck::cast_slice::<u32, u8>(&self.words);
+            for &(offset, len) in ranges {
+                if len == 0 {
+                    continue;
+                }
+                let start = offset as usize;
+                let end = start + len as usize;
+                self.queue
+                    .write_buffer(&self.buffer, offset, &bytes[start..end]);
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockCachedUmaAllocator {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    }
+
+    impl super::super::resources::CachedUmaAllocator for MockCachedUmaAllocator {
+        fn allocate(
+            &self,
+            label: &str,
+            size: u64,
+            usage: wgpu::BufferUsages,
+        ) -> Result<Box<dyn super::super::resources::CachedUmaBuffer>, GpuError> {
+            let word_len = usize::try_from(size.div_ceil(4)).unwrap_or(1);
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (word_len * 4) as u64,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            Ok(Box::new(MockCachedUmaBuffer {
+                buffer,
+                words: vec![0u32; word_len],
+                queue: self.queue.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn push_direct_falls_back_without_blocking_when_ring_slots_are_busy() {
+        let Some(context) = test_context() else {
+            return;
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/noise_192x136_420.pwv1");
+        let bytes = std::fs::read(&path).expect("testdata");
+        let file = crate::bitstream::Pwv1File::parse(&bytes).expect("pwv1");
+        let frame = file.frames().next().expect("frame").expect("valid frame");
+
+        let mut reference_decoder =
+            Decoder::new(context, 192, 136, ChromaSubsampling::Yuv420).expect("reference decoder");
+        let reference = reference_decoder.decode(frame).expect("reference decode");
+
+        let mut decoder =
+            Decoder::new(context, 192, 136, ChromaSubsampling::Yuv420).expect("decoder");
+        let allocator: Arc<dyn super::super::resources::CachedUmaAllocator> =
+            Arc::new(MockCachedUmaAllocator {
+                device: decoder.device.clone(),
+                queue: decoder.queue.clone(),
+            });
+        let table_cap = decoder.table_capacity_bytes();
+        let base_work_cap = decoder.dequant_work_capacity_bytes();
+        let tile_cap = decoder.tile_capacity_bytes();
+        let dequant = DequantTarget {
+            stage: &decoder.pipelines.dequant,
+            pyramid: &decoder.pyramid,
+            params: &decoder.dequant_params,
+            dirty_ballots: &decoder.dirty_ballots,
+            quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+        };
+        let uploads = super::super::resources::DecoderUploads::new(
+            &decoder.device,
+            dequant,
+            table_cap,
+            base_work_cap,
+            tile_cap,
+            MIN_PAYLOAD_WORDS,
+            true,
+            Some(allocator),
+        )
+        .expect("cached uma uploads");
+        let old_uploads = std::mem::replace(&mut decoder.uploads, uploads);
+        old_uploads.destroy_all();
+        decoder.direct_uma_assembly = true;
+
+        // Grow the ring to all MAX_UPLOAD_RING_SLOTS (4) and mark all slots in-flight.
+        for expected_idx in 0..super::super::resources::MAX_UPLOAD_RING_SLOTS {
+            let dequant = DequantTarget {
+                stage: &decoder.pipelines.dequant,
+                pyramid: &decoder.pyramid,
+                params: &decoder.dequant_params,
+                dirty_ballots: &decoder.dirty_ballots,
+                quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+            };
+            let idx = decoder
+                .uploads
+                .acquire_ready_cached_slot(
+                    &decoder.device,
+                    &decoder.queue,
+                    decoder.turns.as_deref(),
+                    dequant,
+                    table_cap,
+                    base_work_cap,
+                    tile_cap,
+                    MIN_PAYLOAD_WORDS,
+                    true,
+                    true,
+                )
+                .expect("acquire")
+                .expect("slot");
+            assert_eq!(idx, expected_idx);
+            decoder.uploads.slot_mut(idx).record_used = true;
+        }
+        assert_eq!(super::super::resources::MAX_UPLOAD_RING_SLOTS, 4);
+
+        // 1. `push_packet` must not block when all 4 slots are busy; it falls back cleanly.
+        decoder.push_packet(frame).expect("push_packet fallback");
+        assert!(decoder.direct_slot.is_none());
+        assert!(decoder.is_ready(false));
+
+        // Free one slot for submit time and verify decoded output matches reference.
+        {
+            let slot = decoder.uploads.slot_mut(0);
+            slot.record_used = false;
+            slot.last_submission = None;
+        }
+        let decoded = decoder.decode_assembled().expect("decode fallback packet");
+        for component in Component::ALL {
+            assert_eq!(
+                decoded.planes[component.index()].data,
+                reference.planes[component.index()].data
+            );
+        }
+
+        // 2. `push_record_spans` must likewise fall back without blocking when all 4 slots are busy.
+        decoder.clear();
+        for idx in 0..super::super::resources::MAX_UPLOAD_RING_SLOTS {
+            decoder.uploads.slot_mut(idx).record_used = true;
+        }
+        let spans: Vec<&[u8]> = frame.chunks(128).collect();
+        decoder
+            .push_record_spans(&spans)
+            .expect("push_record_spans fallback");
+        assert!(decoder.direct_slot.is_none());
+        assert!(decoder.is_ready(false));
+
+        {
+            let slot = decoder.uploads.slot_mut(0);
+            slot.record_used = false;
+            slot.last_submission = None;
+        }
+        let decoded = decoder.decode_assembled().expect("decode fallback spans");
+        for component in Component::ALL {
+            assert_eq!(
+                decoded.planes[component.index()].data,
+                reference.planes[component.index()].data
+            );
+        }
+
+        // 3. With a ready slot available, direct assembly + direct work/tile writes decode identically.
+        decoder.clear();
+        {
+            let slot = decoder.uploads.slot_mut(2);
+            slot.record_used = false;
+            slot.last_submission = None;
+        }
+        decoder
+            .push_record_spans(&spans)
+            .expect("push_record_spans direct");
+        assert!(decoder.direct_slot.is_some());
+        let decoded = decoder.decode_assembled().expect("decode direct spans");
+        for component in Component::ALL {
+            assert_eq!(
+                decoded.planes[component.index()].data,
+                reference.planes[component.index()].data
+            );
+        }
+
+        // 4. Direct tile_ids + dequant_work + Arc<PlaneFill> cache on 8-bit planes.
+        {
+            let textures = Component::ALL.map(|component| {
+                decoder
+                    .create_plane_texture(component)
+                    .expect("plane texture")
+            });
+            let views = textures
+                .each_ref()
+                .map(|texture| texture.create_view(&Default::default()));
+            decoder.clear();
+            decoder
+                .push_record_spans(&spans)
+                .expect("push_record_spans planes #1");
+            assert!(decoder.direct_slot.is_some());
+            decoder
+                .submit_assembled_to_plane_textures(views.each_ref())
+                .expect("submit planes #1");
+            decoder.clear();
+            decoder
+                .push_record_spans(&spans)
+                .expect("push_record_spans planes #2");
+            assert!(decoder.direct_slot.is_some());
+            decoder
+                .submit_assembled_to_plane_textures(views.each_ref())
+                .expect("submit planes #2");
+            decoder
+                .device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+
+            let mut assembler = FrameAssembler::new(
+                FrameLayout::new(192, 136, ChromaSubsampling::Yuv420).expect("layout"),
+            );
+            assembler.push_packet(frame).expect("cpu frame");
+            let cpu_frame = crate::cpu::decode_frame(&assembler.frame()).expect("cpu decode");
+            for (component, texture) in Component::ALL.into_iter().zip(&textures) {
+                let gpu = read_r8(context, texture);
+                let cpu = cpu_frame.planes[component.index()].to_unorm8();
+                let max_diff = gpu
+                    .iter()
+                    .zip(&cpu)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_diff <= 1,
+                    "{component:?} direct planes max_diff={max_diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_slot_tile_ids_binding_across_ring_slots_resize_and_mixed_frames() {
+        let Some(context) = test_context() else {
+            return;
+        };
+        if !context.subgroup_quads() || context.supports_f16() {
+            return;
+        }
+
+        let width = 512u32;
+        let height = 320u32;
+        let mut encoder = crate::encode::Encoder::new(
+            width,
+            height,
+            ChromaSubsampling::Yuv420,
+            crate::encode::Signalling::default(),
+        )
+        .expect("encoder");
+
+        let make_luma = |seed: u32| -> Vec<u8> {
+            (0..height)
+                .flat_map(|row| {
+                    (0..width).map(move |col| {
+                        let v = (col.wrapping_mul(37) ^ row.wrapping_mul(53))
+                            .wrapping_add(seed.wrapping_mul(97))
+                            .wrapping_mul(2_654_435_761);
+                        (v >> 24) as u8
+                    })
+                })
+                .collect()
+        };
+        let make_chroma = |seed: u32| -> Vec<u8> {
+            (0..height / 2)
+                .flat_map(|row| {
+                    (0..width / 2).map(move |col| {
+                        let v = (col.wrapping_mul(19) ^ row.wrapping_mul(41))
+                            .wrapping_add(seed.wrapping_mul(61))
+                            .wrapping_mul(2_654_435_761);
+                        128u8.wrapping_add(((v >> 26) as u8) & 63)
+                    })
+                })
+                .collect()
+        };
+
+        let y_a = make_luma(1);
+        let c_a = make_chroma(1);
+        let y_b = make_luma(2);
+        let c_b = make_chroma(2);
+
+        // Truncate the last detail block to exercise masked & concealed L0 paths.
+        let truncate_last_block = |pkt: &[u8]| -> usize {
+            let mut pos = 8usize;
+            let mut last_block_start = 8usize;
+            while pos + 8 <= pkt.len() {
+                let words = usize::from(u16::from_le_bytes([pkt[pos + 2], pkt[pos + 3]]) & 0xfff);
+                assert!(words > 0 && pos + words * 4 <= pkt.len());
+                last_block_start = pos;
+                pos += words * 4;
+            }
+            assert_eq!(pos, pkt.len());
+            last_block_start
+        };
+
+        // Small packets fit in initial MIN_PAYLOAD_WORDS (16 Ki words = 64 KiB).
+        let seed_pkt = encoder
+            .encode([&y_a, &c_a, &c_a], 16_000)
+            .expect("encode seed");
+        let small_full_a = encoder
+            .encode([&y_a, &c_a, &c_a], 16_000)
+            .expect("encode small A");
+        let small_full_a_repeat = encoder
+            .encode([&y_a, &c_a, &c_a], 16_000)
+            .expect("encode small A repeat");
+        let small_full_b1 = encoder
+            .encode([&y_b, &c_b, &c_b], 16_000)
+            .expect("encode small B1");
+        let small_full_b2 = encoder
+            .encode([&y_b, &c_b, &c_b], 16_000)
+            .expect("encode small B2");
+        let small_full_a_restore = encoder
+            .encode([&y_a, &c_a, &c_a], 16_000)
+            .expect("encode small A restore");
+        let small_partial_b1 = &small_full_b1[..truncate_last_block(&small_full_b1)];
+        let small_partial_b2 = &small_full_b2[..truncate_last_block(&small_full_b2)];
+
+        let mut reference =
+            Decoder::new(context, width, height, ChromaSubsampling::Yuv420).expect("reference");
+        let ref_textures = Component::ALL.map(|component| {
+            reference
+                .create_plane_texture(component)
+                .expect("ref plane")
+        });
+        let ref_views = ref_textures
+            .each_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+
+        let mut decoder =
+            Decoder::new(context, width, height, ChromaSubsampling::Yuv420).expect("decoder");
+        let allocator: Arc<dyn super::super::resources::CachedUmaAllocator> =
+            Arc::new(MockCachedUmaAllocator {
+                device: decoder.device.clone(),
+                queue: decoder.queue.clone(),
+            });
+        let table_cap = decoder.table_capacity_bytes();
+        let base_work_cap = decoder.dequant_work_capacity_bytes();
+        let tile_cap = decoder.tile_capacity_bytes();
+        let dequant = DequantTarget {
+            stage: &decoder.pipelines.dequant,
+            pyramid: &decoder.pyramid,
+            params: &decoder.dequant_params,
+            dirty_ballots: &decoder.dirty_ballots,
+            quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+        };
+        let uploads = super::super::resources::DecoderUploads::new(
+            &decoder.device,
+            dequant,
+            table_cap,
+            base_work_cap,
+            tile_cap,
+            MIN_PAYLOAD_WORDS,
+            true,
+            Some(allocator),
+        )
+        .expect("cached uma uploads");
+        let old_uploads = std::mem::replace(&mut decoder.uploads, uploads);
+        old_uploads.destroy_all();
+        decoder.direct_uma_assembly = true;
+
+        let textures = Component::ALL.map(|component| {
+            decoder
+                .create_plane_texture(component)
+                .expect("plane texture")
+        });
+        let views = textures
+            .each_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+
+        // Grow the ring to all MAX_UPLOAD_RING_SLOTS (4) slots up front.
+        for expected_idx in 0..super::super::resources::MAX_UPLOAD_RING_SLOTS {
+            let dequant = DequantTarget {
+                stage: &decoder.pipelines.dequant,
+                pyramid: &decoder.pyramid,
+                params: &decoder.dequant_params,
+                dirty_ballots: &decoder.dirty_ballots,
+                quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+            };
+            let idx = decoder
+                .uploads
+                .acquire_ready_cached_slot(
+                    &decoder.device,
+                    &decoder.queue,
+                    decoder.turns.as_deref(),
+                    dequant,
+                    table_cap,
+                    base_work_cap,
+                    tile_cap,
+                    MIN_PAYLOAD_WORDS,
+                    true,
+                    true,
+                )
+                .expect("acquire seed slot")
+                .expect("seed slot");
+            assert_eq!(idx, expected_idx);
+            decoder.uploads.slot_mut(idx).record_used = true;
+        }
+        for slot_idx in 0..super::super::resources::MAX_UPLOAD_RING_SLOTS {
+            let slot = decoder.uploads.slot_mut(slot_idx);
+            slot.record_used = false;
+            slot.last_submission = None;
+        }
+
+        // Step across all 4 slots with mixed full, masked, concealed, and repeated frames.
+        // Force a specific slot ready at each step by marking the other 3 slots busy.
+        let run_step = |dec: &mut Decoder,
+                        ref_dec: &mut Decoder,
+                        slot_idx: usize,
+                        pkt: &[u8],
+                        conceal: bool,
+                        expect_direct: bool| {
+            for idx in 0..super::super::resources::MAX_UPLOAD_RING_SLOTS {
+                let slot = dec.uploads.slot_mut(idx);
+                slot.record_used = idx != slot_idx;
+                if idx == slot_idx {
+                    slot.last_submission = None;
+                }
+            }
+            dec.set_concealment(conceal);
+            ref_dec.set_concealment(conceal);
+
+            dec.push_packet(pkt).expect("push direct");
+            assert_eq!(dec.direct_slot.is_some(), expect_direct);
+            dec.submit_assembled_to_plane_textures(views.each_ref())
+                .expect("submit direct");
+            dec.device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll direct");
+            // Restore all slots ready after poll.
+            for idx in 0..super::super::resources::MAX_UPLOAD_RING_SLOTS {
+                let slot = dec.uploads.slot_mut(idx);
+                slot.record_used = false;
+                slot.last_submission = None;
+            }
+
+            ref_dec.push_packet(pkt).expect("push ref");
+            ref_dec
+                .decode_assembled_to_plane_textures(ref_views.each_ref())
+                .expect("decode ref");
+
+            for (component, (got_tex, ref_tex)) in Component::ALL
+                .into_iter()
+                .zip(textures.iter().zip(&ref_textures))
+            {
+                let got = read_r8(context, got_tex);
+                let expected = read_r8(context, ref_tex);
+                assert_eq!(
+                    got, expected,
+                    "slot {slot_idx} conceal={conceal} {component:?} mismatch"
+                );
+            }
+        };
+
+        // Reset sequence numbers cleanly once for the mixed sequence.
+        decoder.clear();
+        reference.clear();
+        // Prime culling history with seed_pkt on slot 0.
+        run_step(&mut decoder, &mut reference, 0, &seed_pkt, false, true);
+        // Slot 0: full A
+        run_step(&mut decoder, &mut reference, 0, &small_full_a, false, true);
+        // Slot 1: repeated identical full A on a different slot (change.count == 0)
+        run_step(
+            &mut decoder,
+            &mut reference,
+            1,
+            &small_full_a_repeat,
+            false,
+            true,
+        );
+        // Slot 2: masked partial B (concealment = false)
+        run_step(
+            &mut decoder,
+            &mut reference,
+            2,
+            small_partial_b1,
+            false,
+            true,
+        );
+        // Slot 3: concealed partial B (concealment = true)
+        run_step(
+            &mut decoder,
+            &mut reference,
+            3,
+            small_partial_b2,
+            true,
+            true,
+        );
+        // Slot 2 again: transition masked -> full on same slot
+        run_step(
+            &mut decoder,
+            &mut reference,
+            2,
+            &small_full_a_restore,
+            false,
+            true,
+        );
+
+        // Now resize every slot's storage via a large packet (spills first, bumping
+        // storage_generation to 1) and verify subsequent direct-slot large frames
+        // on each slot use generation 1 and prune generation 0 entries.
+        for slot_idx in 0..super::super::resources::MAX_UPLOAD_RING_SLOTS {
+            let large_full_a = encoder
+                .encode([&y_a, &c_a, &c_a], 160_000)
+                .expect("encode large A");
+            assert!(
+                large_full_a.len() > MIN_PAYLOAD_WORDS * 4,
+                "large packet ({} bytes) must exceed MIN_PAYLOAD_WORDS ({} bytes)",
+                large_full_a.len(),
+                MIN_PAYLOAD_WORDS * 4
+            );
+            let large_full_b_for_partial = encoder
+                .encode([&y_b, &c_b, &c_b], 160_000)
+                .expect("encode large B partial");
+            let large_partial_b =
+                &large_full_b_for_partial[..truncate_last_block(&large_full_b_for_partial)];
+            let large_full_b = encoder
+                .encode([&y_b, &c_b, &c_b], 160_000)
+                .expect("encode large B");
+
+            assert_eq!(decoder.uploads.slot(slot_idx).storage_generation, 0);
+            run_step(
+                &mut decoder,
+                &mut reference,
+                slot_idx,
+                &large_full_a,
+                false,
+                false,
+            );
+            assert_eq!(decoder.uploads.slot(slot_idx).storage_generation, 1);
+            run_step(
+                &mut decoder,
+                &mut reference,
+                slot_idx,
+                large_partial_b,
+                false,
+                true,
+            );
+            run_step(
+                &mut decoder,
+                &mut reference,
+                slot_idx,
+                &large_full_b,
+                false,
+                true,
+            );
+        }
+
+        let fast = decoder.fast.as_ref().expect("fast tiles");
+        assert!(
+            fast.cached_packed.iter().all(|(tile_source, _)| matches!(
+                tile_source,
+                TileBindingKey::UmaSlot { generation: 1, .. }
+            )),
+            "expected all cached_packed entries to point to generation 1 after resize"
+        );
+    }
+
+    #[test]
+    fn cached_uma_submit_assembled_acquires_caller_queue_lock_once_per_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let Some(base_context) = test_context() else {
+            return;
+        };
+        let locks = Arc::new(AtomicUsize::new(0));
+        let unlocks = Arc::new(AtomicUsize::new(0));
+        struct CountingLock {
+            locks: Arc<AtomicUsize>,
+            unlocks: Arc<AtomicUsize>,
+        }
+        impl super::super::context::CallerQueueLock for CountingLock {
+            fn lock(&self) {
+                self.locks.fetch_add(1, Ordering::SeqCst);
+            }
+            fn unlock(&self) {
+                self.unlocks.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let allocator: Arc<dyn super::super::resources::CachedUmaAllocator> =
+            Arc::new(MockCachedUmaAllocator {
+                device: base_context.device().clone(),
+                queue: base_context.queue().clone(),
+            });
+        let turns = Arc::new(QueueTurns::with_caller_lock(Box::new(CountingLock {
+            locks: Arc::clone(&locks),
+            unlocks: Arc::clone(&unlocks),
+        })));
+        let context = base_context
+            .clone()
+            .with_cached_uma(Arc::clone(&allocator))
+            .with_direct_uma_assembly(true)
+            .with_queue_turns(turns);
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/noise_192x136_420.pwv1");
+        let bytes = std::fs::read(&path).expect("testdata");
+        let file = crate::bitstream::Pwv1File::parse(&bytes).expect("pwv1");
+        let frame = file.frames().next().expect("frame").expect("valid frame");
+
+        let mut decoder =
+            Decoder::new(&context, 192, 136, ChromaSubsampling::Yuv420).expect("decoder");
+        if !decoder.uploads.uses_cached_uma() {
+            let table_cap = decoder.table_capacity_bytes();
+            let base_work_cap = decoder.dequant_work_capacity_bytes();
+            let tile_cap = decoder.tile_capacity_bytes();
+            let dequant = DequantTarget {
+                stage: &decoder.pipelines.dequant,
+                pyramid: &decoder.pyramid,
+                params: &decoder.dequant_params,
+                dirty_ballots: &decoder.dirty_ballots,
+                quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+            };
+            let uploads = super::super::resources::DecoderUploads::new(
+                &decoder.device,
+                dequant,
+                table_cap,
+                base_work_cap,
+                tile_cap,
+                MIN_PAYLOAD_WORDS,
+                true,
+                Some(allocator),
+            )
+            .expect("cached uma uploads");
+            let old_uploads = std::mem::replace(&mut decoder.uploads, uploads);
+            old_uploads.destroy_all();
+            decoder.direct_uma_assembly = true;
+        }
+
+        let textures = Component::ALL.map(|component| {
+            decoder
+                .create_plane_texture(component)
+                .expect("plane texture")
+        });
+        let views = textures
+            .each_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+
+        locks.store(0, Ordering::SeqCst);
+        unlocks.store(0, Ordering::SeqCst);
+        // Run past MAX_UPLOAD_RING_SLOTS (4) to cover both slot growth and slot reuse.
+        let frames = super::super::resources::MAX_UPLOAD_RING_SLOTS + 2;
+        for frame_idx in 0..frames {
+            let before_locks = locks.load(Ordering::SeqCst);
+            let before_unlocks = unlocks.load(Ordering::SeqCst);
+            decoder.clear();
+            decoder.push_packet(frame).expect("push packet");
+            decoder
+                .submit_assembled_to_plane_textures(views.each_ref())
+                .expect("submit_assembled_to_plane_textures");
+            assert_eq!(
+                locks.load(Ordering::SeqCst) - before_locks,
+                1,
+                "frame {frame_idx} acquired caller queue lock more/less than once"
+            );
+            assert_eq!(
+                unlocks.load(Ordering::SeqCst) - before_unlocks,
+                1,
+                "frame {frame_idx} released caller queue lock more/less than once"
+            );
+        }
+        decoder
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        assert_eq!(locks.load(Ordering::SeqCst), frames);
+        assert_eq!(unlocks.load(Ordering::SeqCst), frames);
+    }
+
+    fn read_r8(context: &GpuContext, texture: &wgpu::Texture) -> Vec<u8> {
+        let width = texture.width();
+        let height = texture.height();
+        let row = width;
+        let padded =
+            row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = context.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r8 readback"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        context.queue().submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| result.expect("map"));
+        context
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let mapped = slice.get_mapped_range().expect("mapped");
+        mapped
+            .chunks(padded as usize)
+            .flat_map(|line| line[..row as usize].iter().copied())
+            .collect()
     }
 }

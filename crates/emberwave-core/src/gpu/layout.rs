@@ -27,6 +27,22 @@ const YUV_GROUP_SIZE: u64 = 256;
 /// Largest workgroup grid dimension that every backend supports.
 pub(crate) const MAX_GRID_DIMENSION: u32 = 65_535;
 
+/// How the fast 16-bit inverse stores one decomposition level.
+///
+/// The portable 8-bit path ignores this and keeps every band as scalar
+/// row-major floats in the pyramid. The coarsest level stays scalar even on
+/// the fast path, and so does any level whose width or height is odd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum QuadStorage {
+    /// Row-major `f32` samples in the pyramid.
+    Scalar = 0,
+    /// 2×2 quads of `f16` samples, two `u32` words per quad.
+    Fp16 = 1,
+    /// 2×2 quads of `f32` samples, four floats per quad.
+    F32 = 2,
+}
+
 /// Where everything lives in the GPU buffers, in elements (floats or words).
 #[derive(Debug, Clone)]
 pub(crate) struct BufferLayout {
@@ -34,6 +50,21 @@ pub(crate) struct BufferLayout {
     band_offsets: [[[u32; BANDS_PER_LEVEL]; DECOMPOSITION_LEVELS]; NUM_COMPONENTS],
     /// Size of the pyramid in floats.
     pub pyramid_floats: u64,
+    /// Element offset of intermediate `f16` LL band `[component][level]`.
+    ll_f16_offsets: [[u32; DECOMPOSITION_LEVELS]; NUM_COMPONENTS],
+    /// Size of the intermediate `f16` LL buffer in `f16` elements (even, for
+    /// 4-byte copy alignment).
+    pub ll_f16_elements: u64,
+    /// [`QuadStorage`] of `[component][level]` on the fast 16-bit path.
+    quad_storage: [[u8; DECOMPOSITION_LEVELS]; NUM_COMPONENTS],
+    /// Word offset of an fp16 quad band `[component][level][band]`.
+    quad_fp16_offsets: [[[u32; BANDS_PER_LEVEL]; DECOMPOSITION_LEVELS]; NUM_COMPONENTS],
+    /// Float offset of an f32 quad band `[component][level][band]`.
+    quad_f32_offsets: [[[u32; BANDS_PER_LEVEL]; DECOMPOSITION_LEVELS]; NUM_COMPONENTS],
+    /// Size of the fp16 quad buffer in `u32` words.
+    pub quad_fp16_words: u64,
+    /// Size of the f32 quad buffer in floats.
+    pub quad_f32_floats: u64,
     /// Word offset of each packed 8-bit plane.
     pub packed_offsets: [u32; NUM_COMPONENTS],
     /// Words per row of each packed plane.
@@ -79,6 +110,15 @@ impl BufferLayout {
     ) -> Result<Self, GpuError> {
         let mut band_offsets = [[[ABSENT; BANDS_PER_LEVEL]; DECOMPOSITION_LEVELS]; NUM_COMPONENTS];
         let mut pyramid_floats = 0u64;
+        let mut ll_f16_offsets = [[ABSENT; DECOMPOSITION_LEVELS]; NUM_COMPONENTS];
+        let mut ll_f16_elements = 0u64;
+        let mut quad_storage = [[QuadStorage::Scalar as u8; DECOMPOSITION_LEVELS]; NUM_COMPONENTS];
+        let mut quad_fp16_offsets =
+            [[[ABSENT; BANDS_PER_LEVEL]; DECOMPOSITION_LEVELS]; NUM_COMPONENTS];
+        let mut quad_f32_offsets =
+            [[[ABSENT; BANDS_PER_LEVEL]; DECOMPOSITION_LEVELS]; NUM_COMPONENTS];
+        let mut quad_fp16_words = 0u64;
+        let mut quad_f32_floats = 0u64;
 
         for component in Component::ALL {
             // 4:2:0 chroma has no finest level.
@@ -92,6 +132,31 @@ impl BufferLayout {
                 for band in Band::ALL {
                     offsets[band.index()] = to_offset(pyramid_floats)?;
                     pyramid_floats += u64::from(width) * u64::from(height);
+                }
+                if level + 1 < DECOMPOSITION_LEVELS {
+                    ll_f16_offsets[component.index()][level] = to_offset(ll_f16_elements)?;
+                    ll_f16_elements += (u64::from(width) * u64::from(height)).next_multiple_of(2);
+                }
+                let storage = quad_storage_of(layout, component, level);
+                quad_storage[component.index()][level] = storage as u8;
+                match storage {
+                    QuadStorage::Scalar => {}
+                    QuadStorage::Fp16 => {
+                        let words = u64::from(width / 2) * u64::from(height / 2) * 2;
+                        for band in Band::ALL {
+                            quad_fp16_offsets[component.index()][level][band.index()] =
+                                to_offset(quad_fp16_words)?;
+                            quad_fp16_words += words;
+                        }
+                    }
+                    QuadStorage::F32 => {
+                        let floats = u64::from(width) * u64::from(height);
+                        for band in Band::ALL {
+                            quad_f32_offsets[component.index()][level][band.index()] =
+                                to_offset(quad_f32_floats)?;
+                            quad_f32_floats += floats;
+                        }
+                    }
                 }
             }
         }
@@ -111,6 +176,13 @@ impl BufferLayout {
         Ok(Self {
             band_offsets,
             pyramid_floats,
+            ll_f16_offsets,
+            ll_f16_elements,
+            quad_storage,
+            quad_fp16_offsets,
+            quad_f32_offsets,
+            quad_fp16_words,
+            quad_f32_floats,
             packed_offsets,
             packed_strides,
             packed_words,
@@ -130,6 +202,67 @@ impl BufferLayout {
             .get(level)?
             .get(band.index())?;
         (offset != ABSENT).then_some(offset)
+    }
+
+    /// Element offset of an intermediate `f16` LL band, if the component has that level
+    /// and it is finer than the coarsest level.
+    pub(crate) fn ll_f16_offset(&self, component: Component, level: usize) -> Option<u32> {
+        let offset = *self.ll_f16_offsets.get(component.index())?.get(level)?;
+        (offset != ABSENT).then_some(offset)
+    }
+
+    /// How the fast 16-bit path stores `level` of `component`.
+    pub(crate) fn quad_storage(&self, component: Component, level: usize) -> QuadStorage {
+        match self
+            .quad_storage
+            .get(component.index())
+            .and_then(|levels| levels.get(level))
+            .copied()
+        {
+            Some(1) => QuadStorage::Fp16,
+            Some(2) => QuadStorage::F32,
+            _ => QuadStorage::Scalar,
+        }
+    }
+
+    /// Offset of a packed quad band: words in the fp16 buffer, or floats in
+    /// the f32 quad buffer. `None` when the level stays scalar.
+    pub(crate) fn quad_offset(
+        &self,
+        component: Component,
+        level: usize,
+        band: Band,
+    ) -> Option<u32> {
+        let table = match self.quad_storage(component, level) {
+            QuadStorage::Fp16 => &self.quad_fp16_offsets,
+            QuadStorage::F32 => &self.quad_f32_offsets,
+            QuadStorage::Scalar => return None,
+        };
+        let offset = *table
+            .get(component.index())?
+            .get(level)?
+            .get(band.index())?;
+        (offset != ABSENT).then_some(offset)
+    }
+}
+
+/// Fast-path storage of one level.
+///
+/// The two finest even levels of a component are fp16 quads. Coarser even
+/// levels below the coarsest are f32 quads. The coarsest level, and any level
+/// with an odd side, stay scalar in the pyramid.
+fn quad_storage_of(layout: &FrameLayout, component: Component, level: usize) -> QuadStorage {
+    if level + 1 >= DECOMPOSITION_LEVELS || level < layout.finest_level(component) {
+        return QuadStorage::Scalar;
+    }
+    let (width, height) = layout.level_size(level);
+    if width % 2 != 0 || height % 2 != 0 {
+        return QuadStorage::Scalar;
+    }
+    if level <= layout.finest_level(component) + 1 {
+        QuadStorage::Fp16
+    } else {
+        QuadStorage::F32
     }
 }
 
@@ -208,6 +341,272 @@ impl DequantParams {
     /// Workgroup grid of the dispatch: one workgroup per block.
     pub(crate) fn grid(&self) -> (u32, u32) {
         grid_for(u64::from(self.block_count))
+    }
+}
+
+/// One transmitted band in the fast-path dequantisation table.
+///
+/// `format` is a [`QuadStorage`] value. `dst_offset` is a pyramid float
+/// offset, an fp16 quad word offset, or an f32 quad float offset. Clearing a
+/// block that disappeared also zeroes `pyramid_offset`, so a later 8-bit
+/// decode still sees scalar zeros in the pyramid.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub(crate) struct QuadBandInfo {
+    pub first_block: u32,
+    pub blocks_x: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dst_offset: u32,
+    pub level: u32,
+    pub component: u32,
+    pub format: u32,
+    pub pyramid_offset: u32,
+    pub pad: [u32; 3],
+}
+
+/// Uniform block of `dequant_quads.wgsl`. Not the portable dequant block.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub(crate) struct QuadDequantParams {
+    pub band_count: u32,
+    pub block_count: u32,
+    pub grid_width: u32,
+    pub conceal: u32,
+    pub bands: [QuadBandInfo; MAX_BANDS],
+}
+
+impl QuadDequantParams {
+    /// Band table for the fast 16-bit dequantisation.
+    pub(crate) fn new(layout: &FrameLayout, buffers: &BufferLayout) -> Self {
+        let mut params = Self::zeroed();
+        let mut count = 0;
+        for (component, level, band, info) in layout.bands() {
+            let storage = buffers.quad_storage(component, level);
+            let pyramid_offset = buffers
+                .band_offset(component, level, band)
+                .expect("a transmitted band has pyramid space");
+            let dst_offset = match storage {
+                QuadStorage::Scalar => pyramid_offset,
+                QuadStorage::Fp16 | QuadStorage::F32 => buffers
+                    .quad_offset(component, level, band)
+                    .expect("a packed band has quad space"),
+            };
+            params.bands[count] = QuadBandInfo {
+                first_block: info.first_block,
+                blocks_x: info.blocks_x,
+                width: info.width,
+                height: info.height,
+                dst_offset,
+                level: level as u32,
+                component: component.index() as u32,
+                format: u32::from(storage as u8),
+                pyramid_offset,
+                pad: [0; 3],
+            };
+            count += 1;
+        }
+        params.band_count = count as u32;
+        params.block_count = layout.block_count();
+        params.grid_width = grid_for(u64::from(layout.block_count())).0;
+        params
+    }
+
+    /// `new`, then the atlas origin of each transmitted band in `pad`.
+    ///
+    /// `pad[0]` and `pad[1]` are quad coordinates. `pad[2]` is the band index.
+    /// Offset 0 is a real origin.
+    pub(crate) fn with_atlas(
+        layout: &FrameLayout,
+        buffers: &BufferLayout,
+        atlas: &BandAtlas,
+    ) -> Self {
+        let mut params = Self::new(layout, buffers);
+        for (index, (component, level, band, _)) in layout.bands().enumerate() {
+            let Some((x, y)) = atlas.origin[component.index()][level][band.index()] else {
+                continue;
+            };
+            params.bands[index].pad = [x, y, u32::try_from(band.index()).unwrap_or(0)];
+        }
+        params
+    }
+}
+
+/// Levels below this use `rgba16float` storage in the texture inverse; coarser
+/// levels stay in `rgba32float` so multi-level lifting stays within 10-bit
+/// precision bounds (matching PyroWave's `WaveletFP16Levels`).
+pub(crate) const TEXTURE_FP16_LEVELS: usize = 2;
+
+/// Levels below this keep their transmitted bands in the `rgba16float` atlas.
+/// Two levels more than [`TEXTURE_FP16_LEVELS`]: level 2 and level 3 detail
+/// bands are zero-mean coefficients small enough for `f16`, while level 4
+/// (`LL` and coarse details) and level 4/3 lowpasses stay `f32`.
+pub(crate) const CODED_FP16_LEVELS: usize = TEXTURE_FP16_LEVELS + 2;
+
+pub(crate) type AtlasOrigins =
+    [[[Option<(u32, u32)>; BANDS_PER_LEVEL]; DECOMPOSITION_LEVELS]; NUM_COMPONENTS];
+
+/// Where the texture inverse stores transmitted bands, and the lowpass images
+/// the levels pass to each other.
+///
+/// Fine levels (`< TEXTURE_FP16_LEVELS`) pack into `rgba16float` (`f16_*`);
+/// coarser levels pack into `rgba32float` (`f32_*`). `None` when a transmitted
+/// band is odd or an atlas does not fit `max_dimension`.
+#[derive(Debug, Clone)]
+pub(crate) struct BandAtlas {
+    pub f16_width: u32,
+    pub f16_height: u32,
+    pub f32_width: u32,
+    pub f32_height: u32,
+    pub lowpass_f16_width: u32,
+    pub lowpass_f16_height: u32,
+    pub lowpass_f16_l2_width: u32,
+    pub lowpass_f16_l2_height: u32,
+    pub lowpass_f32_width: u32,
+    pub lowpass_f32_height: u32,
+    pub origin: AtlasOrigins,
+}
+
+fn pack_atlas_shelf(
+    layout: &FrameLayout,
+    max_dimension: u32,
+    width_align: u32,
+    select_level: impl Fn(usize) -> bool,
+    origin: &mut AtlasOrigins,
+) -> Option<(u32, u32)> {
+    let mut x = 0u32;
+    let mut y = 0u32;
+    let mut row_h = 0u32;
+    let mut used_w = 0u32;
+    for (component, level, band, info) in layout.bands() {
+        if !select_level(level) {
+            continue;
+        }
+        if info.width < 2 || info.height < 2 || info.width % 2 != 0 || info.height % 2 != 0 {
+            return None;
+        }
+        let qw = info.width / 2;
+        let qh = info.height / 2;
+        if qw > max_dimension || qh > max_dimension || qw > 0xFFFF || qh > 0xFFFF {
+            return None;
+        }
+        if x > 0 && x + qw > max_dimension {
+            x = 0;
+            y = y.checked_add(row_h)?;
+            row_h = 0;
+        }
+        if y.checked_add(qh)? > max_dimension || x > 0xFFFF || y > 0xFFFF {
+            return None;
+        }
+        origin[component.index()][level][band.index()] = Some((x, y));
+        x += qw;
+        used_w = used_w.max(x);
+        row_h = row_h.max(qh);
+    }
+    let height = y.checked_add(row_h)?;
+    let width = used_w.next_multiple_of(width_align);
+    if height == 0 || width == 0 || width > max_dimension || height > max_dimension {
+        return None;
+    }
+    Some((width, height))
+}
+
+pub(crate) fn band_atlas(layout: &FrameLayout, max_dimension: u32) -> Option<BandAtlas> {
+    if max_dimension < 32 {
+        return None;
+    }
+    let (band0_w, band0_h) = layout.level_size(0);
+    if band0_w < 2 || band0_h < 2 || band0_w % 2 != 0 || band0_h % 2 != 0 {
+        return None;
+    }
+    let lowpass_f16_width = band0_w / 2;
+    let lowpass_f16_height = band0_h / 2;
+    if lowpass_f16_width > max_dimension
+        || lowpass_f16_height > max_dimension
+        || lowpass_f16_width % 16 != 0
+    {
+        return None;
+    }
+
+    let (band1_w, band1_h) = layout.level_size(1);
+    if band1_w < 2 || band1_h < 2 || band1_w % 2 != 0 || band1_h % 2 != 0 {
+        return None;
+    }
+    let lowpass_f16_l2_width = band1_w / 2;
+    let lowpass_f16_l2_height = band1_h / 2;
+    if lowpass_f16_l2_width > max_dimension || lowpass_f16_l2_height > max_dimension {
+        return None;
+    }
+
+    let (band2_w, band2_h) = layout.level_size(2);
+    if band2_w < 2 || band2_h < 2 || band2_w % 2 != 0 || band2_h % 2 != 0 {
+        return None;
+    }
+    let lowpass_f32_width = band2_w / 2;
+    let lowpass_f32_height = band2_h / 2;
+    if lowpass_f32_width > max_dimension || lowpass_f32_height > max_dimension {
+        return None;
+    }
+
+    let mut origin = [[[None; BANDS_PER_LEVEL]; DECOMPOSITION_LEVELS]; NUM_COMPONENTS];
+    let (f16_width, f16_height) = pack_atlas_shelf(
+        layout,
+        max_dimension,
+        32,
+        |level| level < CODED_FP16_LEVELS,
+        &mut origin,
+    )?;
+    let (f32_width, f32_height) = pack_atlas_shelf(
+        layout,
+        max_dimension,
+        16,
+        |level| level >= CODED_FP16_LEVELS,
+        &mut origin,
+    )?;
+    Some(BandAtlas {
+        f16_width,
+        f16_height,
+        f32_width,
+        f32_height,
+        lowpass_f16_width,
+        lowpass_f16_height,
+        lowpass_f16_l2_width,
+        lowpass_f16_l2_height,
+        lowpass_f32_width,
+        lowpass_f32_height,
+        origin,
+    })
+}
+
+/// Per-level origins for `idwt_subgroup_tex.wgsl`. One `u32` per band is
+/// `x | (y << 16)`. `ll_from_image` is 0 only at the coarsest level.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub(crate) struct TexLevelParams {
+    pub origin: [u32; 12],
+    pub ll_from_image: u32,
+    pub ll_end: u32,
+    pub pad: [u32; 2],
+}
+
+impl TexLevelParams {
+    pub(crate) fn new(layout: &FrameLayout, atlas: &BandAtlas, level: usize) -> Self {
+        let mut params = Self::zeroed();
+        params.ll_from_image = u32::from(level + 1 != DECOMPOSITION_LEVELS);
+        let (tiles_x, tiles_y) = super::cull::tile_grid(layout, level);
+        params.ll_end = tiles_x * tiles_y;
+        for component in Component::ALL {
+            if level < layout.finest_level(component) {
+                continue;
+            }
+            for band in Band::ALL {
+                let Some((x, y)) = atlas.origin[component.index()][level][band.index()] else {
+                    continue;
+                };
+                params.origin[component.index() * 4 + band.index()] = x | (y << 16);
+            }
+        }
+        params
     }
 }
 
@@ -603,7 +1002,29 @@ pub(crate) struct TransformLevel {
 
 impl TransformLevel {
     /// Parameters for the transform between the bands of `level` and its image.
+    ///
+    /// The fast inverse packs only the lowpass a plane reads. Coarser images
+    /// stay in the f32 pyramid.
     pub(crate) fn new(layout: &FrameLayout, buffers: &BufferLayout, level: usize) -> Self {
+        Self::build(layout, buffers, level, false)
+    }
+
+    /// Parameters for `idwt_f16.wgsl`, which stores every intermediate image
+    /// as one f16 sample in `ll_f16`.
+    pub(crate) fn with_f16_lowpass(
+        layout: &FrameLayout,
+        buffers: &BufferLayout,
+        level: usize,
+    ) -> Self {
+        Self::build(layout, buffers, level, true)
+    }
+
+    fn build(
+        layout: &FrameLayout,
+        buffers: &BufferLayout,
+        level: usize,
+        f16_every_level: bool,
+    ) -> Self {
         let (band_width, band_height) = layout.level_size(level);
         let mut params = LevelParams {
             band_width,
@@ -629,6 +1050,10 @@ impl TransformLevel {
 
             let comp = &mut params.comps[component.index()];
             comp.band_offset = offsets;
+            comp.pad[0] = buffers.ll_f16_offset(component, level).unwrap_or(ABSENT);
+            // The plane store selects Y, Cb or Cr from this, which matches the
+            // dispatch z while every missing component is a suffix.
+            comp.pad[2] = u32::try_from(component.index()).unwrap_or(0);
             if level == layout.finest_level(component) {
                 let (width, height) = layout.plane_size(component);
                 comp.image_offset = buffers.packed_offsets[component.index()];
@@ -645,6 +1070,16 @@ impl TransformLevel {
                 comp.plane_width = 2 * band_width;
                 comp.plane_height = 2 * band_height;
                 comp.is_plane = 0;
+                // The fast path packs only the lowpass a plane reads. Another
+                // packed hop costs more accuracy than bandwidth. `idwt_f16.wgsl`
+                // stores every intermediate image, so it needs each offset.
+                if f16_every_level || level - 1 == layout.finest_level(component) {
+                    comp.pad[1] = buffers
+                        .ll_f16_offset(component, level - 1)
+                        .unwrap_or(ABSENT);
+                } else {
+                    comp.pad[1] = ABSENT;
+                }
             }
             components += 1;
         }
@@ -654,9 +1089,14 @@ impl TransformLevel {
 
     /// Workgroup grid: 32x32 tiles of the image in x and y, components in z.
     pub(crate) fn grid(&self) -> (u32, u32, u32) {
+        self.grid_for_tile(32, 32)
+    }
+
+    /// Workgroup grid for a given `(tile_width, tile_height)` output tile.
+    pub(crate) fn grid_for_tile(&self, tile_width: u32, tile_height: u32) -> (u32, u32, u32) {
         (
-            self.params.image_width.div_ceil(32),
-            self.params.image_height.div_ceil(32),
+            self.params.image_width.div_ceil(tile_width),
+            self.params.image_height.div_ceil(tile_height),
             self.components,
         )
     }
@@ -739,6 +1179,8 @@ mod tests {
         // Uniform buffers need struct sizes that are multiples of 16 bytes.
         assert_eq!(size_of::<BandInfo>(), 32);
         assert_eq!(size_of::<DequantParams>(), 16 + 32 * MAX_BANDS);
+        assert_eq!(size_of::<QuadBandInfo>(), 48);
+        assert_eq!(size_of::<QuadDequantParams>(), 16 + 48 * MAX_BANDS);
         // The decoder writes the one word through the queue by its offset.
         assert_eq!(
             std::mem::offset_of!(DequantParams, conceal) as u64,
@@ -747,6 +1189,7 @@ mod tests {
         assert_eq!(size_of::<ConcealParams>(), 48);
         assert_eq!(size_of::<CompParams>(), 48);
         assert_eq!(size_of::<LevelParams>(), 16 + 3 * 48);
+        assert_eq!(size_of::<TexLevelParams>(), 64);
         assert_eq!(size_of::<YuvParams>(), 64 + 3 * 16);
         assert_eq!(size_of::<QuantBand>(), 32);
         assert_eq!(size_of::<QuantParams>(), 16 + 32 * MAX_BANDS);
@@ -758,6 +1201,48 @@ mod tests {
         // RateState in `rate.wgsl`.
         assert_eq!(RATE_STATE_BYTES, 4 * (512 + 6));
         assert_eq!(MAX_BLOCK_WORDS, 622);
+    }
+
+    #[test]
+    fn band_atlas_packs_even_frames_and_rejects_an_odd_band() {
+        // 160x128 aligns to itself. Level 4 is 5 samples wide, so the frame
+        // stays on the buffer inverse.
+        let odd = FrameLayout::new(160, 128, ChromaSubsampling::Yuv420).unwrap();
+        assert!(band_atlas(&odd, 8192).is_none());
+
+        for (width, height) in [(128, 128), (3840, 2160)] {
+            let layout = FrameLayout::new(width, height, ChromaSubsampling::Yuv420).unwrap();
+            let atlas = band_atlas(&layout, 8192).expect("even bands");
+            assert_eq!(atlas.f16_width % 32, 0);
+            assert_eq!(atlas.f32_width % 16, 0);
+            assert_eq!(atlas.lowpass_f16_width % 16, 0);
+            assert_eq!(atlas.lowpass_f16_l2_width, atlas.lowpass_f16_width / 2);
+            assert_eq!(atlas.lowpass_f16_l2_height, atlas.lowpass_f16_height / 2);
+            assert_eq!(atlas.lowpass_f32_width, atlas.lowpass_f16_l2_width / 2);
+            assert_eq!(atlas.lowpass_f32_height, atlas.lowpass_f16_l2_height / 2);
+            assert!(atlas.f16_width <= 8192 && atlas.f16_height <= 8192);
+            assert!(atlas.f32_width <= 8192 && atlas.f32_height <= 8192);
+            let mut placed_f16 = Vec::new();
+            let mut placed_f32 = Vec::new();
+            for (component, level, band, info) in layout.bands() {
+                let (x, y) = atlas.origin[component.index()][level][band.index()]
+                    .expect("a transmitted band has an origin");
+                let qw = info.width / 2;
+                let qh = info.height / 2;
+                let (aw, ah, placed) = if level < CODED_FP16_LEVELS {
+                    (atlas.f16_width, atlas.f16_height, &mut placed_f16)
+                } else {
+                    (atlas.f32_width, atlas.f32_height, &mut placed_f32)
+                };
+                assert!(x + qw <= aw && y + qh <= ah);
+                for &(ox, oy, ow, oh) in placed.iter() {
+                    let separate = x + qw <= ox || ox + ow <= x || y + qh <= oy || oy + oh <= y;
+                    assert!(separate, "{width}x{height} overlap at {x},{y}");
+                }
+                placed.push((x, y, qw, qh));
+            }
+            assert!(atlas.origin[Component::Y.index()][0][Band::Ll.index()].is_none());
+        }
     }
 
     #[test]
@@ -954,6 +1439,100 @@ mod tests {
         let layout = FrameLayout::new(131, 67, ChromaSubsampling::Yuv444).unwrap();
         let buffers = BufferLayout::new(&layout).unwrap();
         assert_eq!(TransformLevel::new(&layout, &buffers, 0).components, 3);
+    }
+
+    #[test]
+    fn finest_420_luma_reads_the_lowpass_level_one_writes() {
+        let layout = FrameLayout::new(3840, 2160, ChromaSubsampling::Yuv420).unwrap();
+        let buffers = BufferLayout::for_decoder(&layout).unwrap();
+        let finest = TransformLevel::new(&layout, &buffers, 0);
+        // The plane itself is not a packed lowpass. Level 1 writes the band
+        // this level reads on even rows.
+        assert_eq!(finest.params.comps[0].pad[1], 0);
+        assert_eq!(finest.params.comps[0].pad[2], 0);
+        assert_eq!(
+            finest.params.comps[0].pad[0],
+            buffers.ll_f16_offset(Component::Y, 0).unwrap()
+        );
+
+        let level1 = TransformLevel::new(&layout, &buffers, 1);
+        assert_eq!(level1.params.comps[0].pad[1], finest.params.comps[0].pad[0]);
+        let level2 = TransformLevel::new(&layout, &buffers, 2);
+        assert_eq!(level2.params.comps[0].pad[1], ABSENT);
+        assert_eq!(
+            level2.params.comps[1].pad[1],
+            buffers.ll_f16_offset(Component::Cb, 1).unwrap()
+        );
+        assert_eq!(level1.params.comps[1].is_plane, 1);
+        assert_eq!(level1.params.comps[1].pad[1], 0);
+        assert_eq!(level1.params.comps[1].pad[2], 1);
+        assert_eq!(level1.params.comps[2].pad[2], 2);
+
+        let layout = FrameLayout::new(64, 64, ChromaSubsampling::Yuv444).unwrap();
+        let buffers = BufferLayout::new(&layout).unwrap();
+        let finest = TransformLevel::new(&layout, &buffers, 0);
+        assert_eq!(finest.params.comps[0].pad[1], 0);
+        assert_eq!(finest.params.comps[2].pad[2], 2);
+    }
+
+    #[test]
+    fn fast_quads_pack_the_two_finest_levels_and_leave_the_coarsest_scalar() {
+        let layout = FrameLayout::new(3840, 2160, ChromaSubsampling::Yuv420).unwrap();
+        let buffers = BufferLayout::for_decoder(&layout).unwrap();
+        assert_eq!(buffers.quad_storage(Component::Y, 0), QuadStorage::Fp16);
+        assert_eq!(buffers.quad_storage(Component::Y, 1), QuadStorage::Fp16);
+        assert_eq!(buffers.quad_storage(Component::Y, 2), QuadStorage::F32);
+        assert_eq!(buffers.quad_storage(Component::Y, 3), QuadStorage::F32);
+        assert_eq!(buffers.quad_storage(Component::Y, 4), QuadStorage::Scalar);
+        assert_eq!(buffers.quad_storage(Component::Cb, 1), QuadStorage::Fp16);
+        assert_eq!(buffers.quad_storage(Component::Cb, 2), QuadStorage::Fp16);
+        assert_eq!(buffers.quad_storage(Component::Cb, 3), QuadStorage::F32);
+        assert_eq!(buffers.quad_storage(Component::Cb, 4), QuadStorage::Scalar);
+        assert!(buffers.quad_offset(Component::Y, 4, Band::Ll).is_none());
+        assert_eq!(buffers.quad_offset(Component::Y, 0, Band::Ll), Some(0));
+
+        // The portable parameters still describe the f32 pyramid.
+        let portable = TransformLevel::new(&layout, &buffers, 2);
+        assert_eq!(portable.params.comps[0].is_plane, 0);
+        assert_eq!(portable.params.comps[0].pad[1], ABSENT);
+
+        let odd = FrameLayout::new(131, 67, ChromaSubsampling::Yuv444).unwrap();
+        let odd_buffers = BufferLayout::new(&odd).unwrap();
+        assert_eq!(
+            odd_buffers.quad_storage(Component::Y, 4),
+            QuadStorage::Scalar
+        );
+        let params = QuadDequantParams::new(&layout, &buffers);
+        assert_eq!(params.band_count, layout.bands().count() as u32);
+        assert!(params.bands.iter().any(|band| band.format == 1));
+        assert!(params.bands.iter().any(|band| band.format == 0));
+    }
+
+    #[test]
+    fn shader_f16_stores_every_intermediate_lowpass() {
+        let layout = FrameLayout::new(3840, 2160, ChromaSubsampling::Yuv420).unwrap();
+        let buffers = BufferLayout::for_decoder(&layout).unwrap();
+        // Level 2 writes Y's level-1 image. That image is not the plane input,
+        // so the fast path leaves it in the f32 pyramid.
+        let fast = TransformLevel::new(&layout, &buffers, 2);
+        assert_eq!(fast.params.comps[0].pad[1], ABSENT);
+        let f16 = TransformLevel::with_f16_lowpass(&layout, &buffers, 2);
+        assert_eq!(
+            f16.params.comps[0].pad[1],
+            buffers.ll_f16_offset(Component::Y, 1).unwrap()
+        );
+        let coarse = TransformLevel::with_f16_lowpass(&layout, &buffers, 4);
+        assert_eq!(
+            coarse.params.comps[0].pad[1],
+            buffers.ll_f16_offset(Component::Y, 3).unwrap()
+        );
+        let finest = TransformLevel::with_f16_lowpass(&layout, &buffers, 0);
+        assert_eq!(finest.params.comps[0].is_plane, 1);
+        assert_eq!(finest.params.comps[0].pad[1], 0);
+        assert_eq!(
+            finest.params.comps[0].pad[0],
+            buffers.ll_f16_offset(Component::Y, 0).unwrap()
+        );
     }
 
     #[test]

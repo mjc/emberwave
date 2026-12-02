@@ -5,6 +5,8 @@
 //! most of all), so a [`GpuContext`](super::GpuContext) builds them on first
 //! use and hands out the same ones afterwards.
 
+use std::borrow::Cow;
+
 use crate::bitstream::ChromaSubsampling;
 
 use super::decoder::PLANE_FORMAT;
@@ -22,6 +24,7 @@ pub(crate) struct Stage {
 #[derive(Debug)]
 pub(crate) struct Pipelines {
     pub dequant: Stage,
+    pub dequant_clear: Stage,
     pub idwt: Stage,
     /// The inverse transform that stores the planes into textures, on a
     /// device that can (decision D52).
@@ -34,60 +37,339 @@ impl Pipelines {
     /// device must have the adapter's own format features then, and take
     /// [`PLANE_FORMAT`] as a storage texture. A device that fails to build
     /// it decodes with the copies.
-    pub(crate) fn new(device: &wgpu::Device, plane_stores: bool) -> Result<Self, GpuError> {
-        let mut pipelines = with_error_scope(device, || Self {
-            dequant: create_stage(
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        plane_stores: bool,
+        shader_f16: bool,
+    ) -> Result<Self, GpuError> {
+        let idwt_entries: &[wgpu::BindGroupLayoutEntry] = if shader_f16 {
+            &[
+                storage_entry(0, false),
+                storage_entry(1, false),
+                uniform_entry(2),
+                storage_entry(6, false),
+            ]
+        } else {
+            &[
+                storage_entry(0, false),
+                storage_entry(1, false),
+                uniform_entry(2),
+            ]
+        };
+        let idwt_source = if shader_f16 {
+            shader_sources::IDWT_F16
+        } else {
+            shader_sources::IDWT
+        };
+        let mut pipelines = with_error_scope(device, || {
+            let [dequant, dequant_clear] = create_stages(
                 device,
                 "dequant",
                 shader_sources::DEQUANT,
+                ["main", "clear_blocks"],
                 &[
                     storage_entry(0, true),
                     storage_entry(1, true),
                     storage_entry(2, false),
                     uniform_entry(3),
+                    storage_entry(4, false),
                 ],
-            ),
-            idwt: create_stage(
-                device,
-                "idwt",
-                shader_sources::IDWT,
-                &[
-                    storage_entry(0, false),
-                    storage_entry(1, false),
-                    uniform_entry(2),
-                ],
-            ),
-            idwt_planes: None,
-            yuv2rgb: create_stage(
-                device,
-                "yuv2rgb",
-                shader_sources::YUV2RGB,
-                &[
-                    storage_entry(0, true),
-                    storage_entry(1, false),
-                    uniform_entry(2),
-                ],
-            ),
+            );
+            Self {
+                dequant,
+                dequant_clear,
+                idwt: create_stage(device, "idwt", idwt_source, idwt_entries),
+                idwt_planes: None,
+                yuv2rgb: create_stage(
+                    device,
+                    "yuv2rgb",
+                    shader_sources::YUV2RGB,
+                    &[
+                        storage_entry(0, true),
+                        storage_entry(1, false),
+                        uniform_entry(2),
+                    ],
+                ),
+            }
         })?;
         if plane_stores {
+            let plane_entries: &[wgpu::BindGroupLayoutEntry] = if shader_f16 {
+                &[
+                    storage_entry(0, false),
+                    uniform_entry(2),
+                    plane_entry(3, PLANE_FORMAT),
+                    plane_entry(4, PLANE_FORMAT),
+                    plane_entry(5, PLANE_FORMAT),
+                    storage_entry(6, false),
+                ]
+            } else {
+                &[
+                    storage_entry(0, false),
+                    uniform_entry(2),
+                    plane_entry(3, PLANE_FORMAT),
+                    plane_entry(4, PLANE_FORMAT),
+                    plane_entry(5, PLANE_FORMAT),
+                ]
+            };
+            let plane_source = if shader_f16 {
+                shader_sources::IDWT_PLANES_F16
+            } else {
+                shader_sources::IDWT_PLANES
+            };
             pipelines.idwt_planes = with_error_scope(device, || {
-                create_stage(
-                    device,
-                    "idwt planes",
-                    shader_sources::IDWT_PLANES,
-                    &[
-                        storage_entry(0, false),
-                        uniform_entry(2),
-                        plane_entry(3),
-                        plane_entry(4),
-                        plane_entry(5),
-                    ],
-                )
+                create_stage(device, "idwt planes", plane_source, plane_entries)
             })
             .ok();
         }
         Ok(pipelines)
     }
+}
+
+/// The fast-path dequantisation, main and clear, sharing one bind group layout.
+/// Compiled when a decoder can run the fast 16-bit inverse, not with the
+/// portable pipelines: `pack2x16float` is not in the portable set.
+pub(crate) struct QuadStages {
+    pub main: Stage,
+    pub clear: Stage,
+}
+
+/// Fast dequantisation that writes the coefficient atlas. The quad
+/// buffers stay in the layout because the shared shader still declares them.
+pub(crate) fn dequant_quads_tex_stages(device: &wgpu::Device) -> Result<QuadStages, GpuError> {
+    dequant_quad_stages(
+        device,
+        "dequant quads tex",
+        shader_sources::DEQUANT_QUADS_TEX,
+        true,
+    )
+}
+
+fn dequant_quad_stages(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+    atlas: bool,
+) -> Result<QuadStages, GpuError> {
+    let mut entries = vec![
+        storage_entry(0, true),
+        storage_entry(1, true),
+        storage_entry(2, false),
+        uniform_entry(3),
+        storage_entry(4, false),
+        storage_entry(7, false),
+        storage_entry(8, false),
+    ];
+    if atlas {
+        entries.push(storage_array_entry(10, wgpu::TextureFormat::Rgba16Float));
+        entries.push(storage_array_entry(11, wgpu::TextureFormat::Rgba32Float));
+    }
+    with_error_scope(device, || {
+        let [main, clear] =
+            create_stages(device, label, source, ["main", "clear_blocks"], &entries);
+        QuadStages { main, clear }
+    })
+}
+
+/// The fine-level texture inverse stages that pack 8-bit samples into `self.packed`.
+#[derive(Debug)]
+pub(crate) struct PackedTextureStages {
+    pub ll_out: Stage,
+    pub plane_packed: Stage,
+    pub mixed: Stage,
+    pub plane_y: Stage,
+    pub plane_y_ll: Stage,
+    pub plane_y_full: Stage,
+}
+
+/// Rewrites `shared_block` and its accessors in a fine-level texture iDWT
+/// shader from `array<u32, count>` (`pack2x16float`/`unpack2x16float`) to
+/// native `array<vec2<f16>, count>` with `enable f16;`.
+pub(crate) fn texture_shader_with_native_f16(source: &str, count: usize) -> String {
+    let from = format!(
+        "var<workgroup> shared_block: array<u32, {count}>;\n\n\
+         fn load_shared(row: u32, col: u32) -> vec2<f32> {{\n\
+         \x20   return unpack2x16float(shared_block[row * SHARED_STRIDE + col]);\n\
+         }}\n\n\
+         fn store_shared(row: u32, col: u32, v: vec2<f32>) {{\n\
+         \x20   shared_block[row * SHARED_STRIDE + col] = pack2x16float(v);\n\
+         }}"
+    );
+    let to = format!(
+        "var<workgroup> shared_block: array<vec2<f16>, {count}>;\n\n\
+         fn load_shared(row: u32, col: u32) -> vec2<f32> {{\n\
+         \x20   return vec2<f32>(shared_block[row * SHARED_STRIDE + col]);\n\
+         }}\n\n\
+         fn store_shared(row: u32, col: u32, v: vec2<f32>) {{\n\
+         \x20   shared_block[row * SHARED_STRIDE + col] = vec2<f16>(v);\n\
+         }}"
+    );
+    let body = source.replacen(&from, &to, 1);
+    let rewritten = format!("enable f16;\n{body}");
+    debug_assert_ne!(rewritten, format!("enable f16;\n{source}"));
+    rewritten
+}
+
+pub(crate) fn idwt_packed_texture_stages(
+    device: &wgpu::Device,
+    shader_f16: bool,
+) -> Result<PackedTextureStages, GpuError> {
+    let (l1_source, plane_y_ll_source, plane_y_full_source): (
+        Cow<'static, str>,
+        Cow<'static, str>,
+        Cow<'static, str>,
+    ) = if shader_f16 {
+        (
+            texture_shader_with_native_f16(shader_sources::IDWT_SUBGROUP_TEX_L1, 820).into(),
+            texture_shader_with_native_f16(shader_sources::IDWT_PLANE_Y_LL, 420).into(),
+            texture_shader_with_native_f16(shader_sources::IDWT_PLANE_Y_FULL, 820).into(),
+        )
+    } else {
+        (
+            shader_sources::IDWT_SUBGROUP_TEX_L1.into(),
+            shader_sources::IDWT_PLANE_Y_LL.into(),
+            shader_sources::IDWT_PLANE_Y_FULL.into(),
+        )
+    };
+    with_error_scope(device, || {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("idwt packed texture"),
+            source: wgpu::ShaderSource::Wgsl(shader_sources::IDWT_SUBGROUP_TEX.into()),
+        });
+        let l1_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("idwt packed texture l1"),
+            source: wgpu::ShaderSource::Wgsl(l1_source),
+        });
+        let ll_out = create_stage_with_module(
+            device,
+            &l1_module,
+            "idwt packed texture ll",
+            "main_ll_out",
+            &[
+                uniform_entry(2),
+                storage_entry(9, true),
+                sampled_array_entry(10),
+                sampled_array_entry(11),
+                storage_array_entry(12, wgpu::TextureFormat::Rgba16Float),
+                uniform_entry(13),
+            ],
+        );
+        let mixed = create_stage_with_module(
+            device,
+            &l1_module,
+            "idwt packed texture",
+            "main_packed",
+            &[
+                storage_entry(1, false),
+                uniform_entry(2),
+                storage_entry(9, true),
+                sampled_array_entry(10),
+                sampled_array_entry(11),
+                storage_array_entry(12, wgpu::TextureFormat::Rgba16Float),
+                uniform_entry(13),
+            ],
+        );
+        let packed_entries = [
+            storage_entry(1, false),
+            uniform_entry(2),
+            storage_entry(9, true),
+            sampled_array_entry(10),
+            sampled_array_entry(11),
+            uniform_entry(13),
+        ];
+        let plane_packed = create_stage_with_module(
+            device,
+            &module,
+            "idwt packed texture plane",
+            "main_packed",
+            &packed_entries,
+        );
+        let plane_y = create_stage_with_module(
+            device,
+            &module,
+            "idwt packed texture plane y",
+            "main_packed_y",
+            &packed_entries,
+        );
+        let plane_y_ll_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("idwt packed texture plane y ll"),
+            source: wgpu::ShaderSource::Wgsl(plane_y_ll_source),
+        });
+        let plane_y_ll = create_stage_with_module(
+            device,
+            &plane_y_ll_module,
+            "idwt packed texture plane y ll",
+            "main_packed",
+            &packed_entries,
+        );
+        let plane_y_full_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("idwt packed texture plane y full"),
+            source: wgpu::ShaderSource::Wgsl(plane_y_full_source),
+        });
+        let plane_y_full = create_stage_with_module(
+            device,
+            &plane_y_full_module,
+            "idwt packed texture plane y full",
+            "main_packed",
+            &packed_entries,
+        );
+        PackedTextureStages {
+            ll_out,
+            plane_packed,
+            mixed,
+            plane_y,
+            plane_y_ll,
+            plane_y_full,
+        }
+    })
+}
+
+/// The coarse-level texture inverse stages (levels >= 2): `f32_out` writes
+/// `rgba32float` lowpass quads (levels 4 and 3), and `f16_out` writes
+/// `rgba16float` lowpass quads (level 2) while keeping all lifting math and
+/// workgroup memory in `f32`.
+#[derive(Debug)]
+pub(crate) struct CoarseTextureStages {
+    pub f32_out: Stage,
+    pub f16_out: Stage,
+}
+
+pub(crate) fn idwt_texture_coarse_stages(
+    device: &wgpu::Device,
+) -> Result<CoarseTextureStages, GpuError> {
+    let f16_out_source = shader_sources::IDWT_SUBGROUP_TEX_F32.replacen(
+        "texture_storage_2d_array<rgba32float, write>",
+        "texture_storage_2d_array<rgba16float, write>",
+        1,
+    );
+    debug_assert_ne!(f16_out_source, shader_sources::IDWT_SUBGROUP_TEX_F32);
+    with_error_scope(device, || CoarseTextureStages {
+        f32_out: create_stage(
+            device,
+            "idwt texture f32",
+            shader_sources::IDWT_SUBGROUP_TEX_F32,
+            &[
+                uniform_entry(2),
+                storage_entry(9, true),
+                sampled_array_entry(10),
+                sampled_array_entry(11),
+                storage_array_entry(12, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(13),
+            ],
+        ),
+        f16_out: create_stage(
+            device,
+            "idwt texture f32 to f16",
+            &f16_out_source,
+            &[
+                uniform_entry(2),
+                storage_entry(9, true),
+                sampled_array_entry(10),
+                sampled_array_entry(11),
+                storage_array_entry(12, wgpu::TextureFormat::Rgba16Float),
+                uniform_entry(13),
+            ],
+        ),
+    })
 }
 
 /// The stage of `conceal.wgsl`, the concealment of the blocks a frame drawn
@@ -105,6 +387,28 @@ pub(crate) fn conceal_stage(device: &wgpu::Device) -> Result<Stage, GpuError> {
                 uniform_entry(2),
                 uniform_entry(3),
                 storage_entry(4, true),
+            ],
+        )
+    })
+}
+
+/// Concealment stage for the fast texture-atlas dequantisation path.
+pub(crate) fn conceal_quads_tex_stage(device: &wgpu::Device) -> Result<Stage, GpuError> {
+    with_error_scope(device, || {
+        create_stage(
+            device,
+            "conceal quads tex",
+            shader_sources::CONCEAL_QUADS_TEX,
+            &[
+                storage_entry(0, true),
+                storage_entry(1, false),
+                uniform_entry(2),
+                uniform_entry(3),
+                storage_entry(4, true),
+                storage_entry(7, false),
+                storage_entry(8, false),
+                storage_array_entry(10, wgpu::TextureFormat::Rgba16Float),
+                storage_array_entry(11, wgpu::TextureFormat::Rgba32Float),
             ],
         )
     })
@@ -292,14 +596,40 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 /// A plane's texture that `idwt_planes.wgsl` stores into.
-fn plane_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+fn plane_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
-            format: PLANE_FORMAT,
+            format,
             view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn sampled_array_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn storage_array_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2Array,
         },
         count: None,
     }
@@ -402,6 +732,37 @@ impl DrawPipeline {
     }
 }
 
+/// One entry point of a pre-compiled `module` with its own bind group layout.
+fn create_stage_with_module(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    label: &str,
+    entry_point: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> Stage {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries,
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        module,
+        entry_point: Some(entry_point),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        },
+        cache: None,
+    });
+    Stage { pipeline, layout }
+}
+
 /// The pipeline of a shader whose entry point is `main`.
 fn create_stage(
     device: &wgpu::Device,
@@ -466,13 +827,22 @@ fn create_stages<const N: usize>(
     })
 }
 
-/// Runs `body` and turns validation and out-of-memory errors raised inside it
-/// into an error value instead of letting the default handler panic.
+/// Error captured by [`with_error_scope_kind`], separating wgpu validation
+/// errors from device errors such as internal or out-of-memory failures.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum ScopedError {
+    Validation(String),
+    Device(GpuError),
+}
+
+/// Runs `body` and turns validation, internal and out-of-memory errors raised
+/// inside it into a [`ScopedError`] instead of letting the default handler
+/// panic.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_error_scope<T>(
+pub(crate) fn with_error_scope_kind<T>(
     device: &wgpu::Device,
     body: impl FnOnce() -> T,
-) -> Result<T, GpuError> {
+) -> Result<T, ScopedError> {
     let memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     // Internal errors are what a driver's failure to compile a shader or to
     // build a pipeline becomes.
@@ -484,10 +854,36 @@ pub(crate) fn with_error_scope<T>(
     let internal = pollster::block_on(internal_scope.pop());
     let memory = pollster::block_on(memory_scope.pop());
 
-    match validation.or(internal).or(memory) {
-        Some(error) => Err(GpuError::Device(error.to_string())),
-        None => Ok(value),
+    if let Some(error) = validation {
+        Err(ScopedError::Validation(error.to_string()))
+    } else if let Some(error) = internal.or(memory) {
+        Err(ScopedError::Device(GpuError::Device(error.to_string())))
+    } else {
+        Ok(value)
     }
+}
+
+/// Runs `body` and turns validation and out-of-memory errors raised inside it
+/// into an error value instead of letting the default handler panic.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_error_scope<T>(
+    device: &wgpu::Device,
+    body: impl FnOnce() -> T,
+) -> Result<T, GpuError> {
+    with_error_scope_kind(device, body).map_err(|error| match error {
+        ScopedError::Validation(message) => GpuError::Device(message),
+        ScopedError::Device(error) => error,
+    })
+}
+
+/// In a browser nothing may block, so the scopes cannot be waited for. The
+/// work runs as it is; WebGPU reports its errors to the browser's console.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn with_error_scope_kind<T>(
+    _device: &wgpu::Device,
+    body: impl FnOnce() -> T,
+) -> Result<T, ScopedError> {
+    Ok(body())
 }
 
 /// In a browser nothing may block, so the scopes cannot be waited for. The
