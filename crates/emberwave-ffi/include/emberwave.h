@@ -108,6 +108,10 @@
 // the adapter the caller named, for textures it shares.
 #define EMBERWAVE_CONTEXT_KIND_D3D12 3
 
+// Bit flag in `EmberwaveContextInfo.features` indicating that the context
+// supports `EMBERWAVE_PLANE_FORMAT_R16` decoded plane textures.
+#define EMBERWAVE_CONTEXT_FEATURE_PLANE_R16 (1 << 0)
+
 // Bit flag in `EmberwaveContextInfo.features` indicating that decoders on the
 // context can store 8-bit decoded planes directly into storage-capable plane
 // textures (`VK_IMAGE_USAGE_STORAGE_BIT` on Vulkan,
@@ -156,6 +160,15 @@
 // 255: `MTLPixelFormatBGRA8Unorm` in Metal, the format of most display
 // surfaces, onto which a copy needs the same order.
 #define EMBERWAVE_TEXTURE_BGRA8 1
+
+// 8-bit unsigned normalised plane format (`R8Unorm`: `VK_FORMAT_R8_UNORM`,
+// `MTLPixelFormatR8Unorm`, `DXGI_FORMAT_R8_UNORM`), the default.
+#define EMBERWAVE_PLANE_FORMAT_R8 0
+
+// 16-bit unsigned normalised plane format (`R16Unorm`: `VK_FORMAT_R16_UNORM`,
+// `MTLPixelFormatR16Unorm`, `DXGI_FORMAT_R16_UNORM`), for 10-bit and
+// higher-precision decoded planes.
+#define EMBERWAVE_PLANE_FORMAT_R16 1
 
 // The luma plane, for `emberwave_texture_create_plane`, the functions that
 // wrap a plane of the caller's for decodes
@@ -227,10 +240,13 @@ typedef enum EmberwaveStatus {
   // A bug in emberwave. Destroy the object the call was made on.
   EMBERWAVE_STATUS_INTERNAL = 7,
   // The system lacks the graphics API of the call, which makes a context
-  // on it or wraps one of its objects: Metal's off Apple's systems,
+  // on it or wraps one of its objects (Metal's off Apple's systems,
   // Vulkan's off Linux, Android and 64-bit Windows, Direct3D's off
-  // Windows. The calls that take what such a context made give
-  // `EMBERWAVE_STATUS_INVALID_ARGUMENT` for a context of another kind.
+  // Windows), or the device lacks an optional GPU capability required by
+  // the call, such as `EMBERWAVE_PLANE_FORMAT_R16`
+  // (`EMBERWAVE_CONTEXT_FEATURE_PLANE_R16`). The calls that take what a
+  // platform context made give `EMBERWAVE_STATUS_INVALID_ARGUMENT` for a
+  // context of another kind.
   EMBERWAVE_STATUS_UNSUPPORTED = 8,
   // An output array or buffer of the caller's, or an encode's budget, is
   // too small. Where the call can tell how much it needs, it stores that
@@ -262,8 +278,9 @@ typedef struct EmberwaveEncoder EmberwaveEncoder;
 // `emberwave_decoder_submit_plane_textures_metal`, and their `_vulkan` and
 // `_d3d12` forms, for the caller's graphics API to read on the GPU.
 // emberwave makes it (`emberwave_texture_create`,
-// `emberwave_texture_create_plane`), wraps a Metal texture or a Vulkan
-// image of the caller's (`emberwave_texture_from_metal`,
+// `emberwave_texture_create_plane`,
+// `emberwave_texture_create_plane_with_format`), wraps a Metal texture or a
+// Vulkan image of the caller's (`emberwave_texture_from_metal`,
 // `emberwave_texture_from_metal_plane`, `emberwave_texture_from_vulkan`,
 // `emberwave_texture_from_vulkan_plane`), or opens a Direct3D texture the
 // caller shares (`emberwave_texture_from_d3d12`,
@@ -273,10 +290,11 @@ typedef struct EmberwaveEncoder EmberwaveEncoder;
 // for `emberwave_encoder_encode_textures` and its `_vulkan` and `_d3d12`
 // forms to read (`emberwave_texture_from_metal_source`,
 // `emberwave_texture_from_vulkan_source`,
-// `emberwave_texture_from_d3d12_source`, decision D62). A texture of a
-// plane serves the decoders and encoders of its context whose pictures
-// have planes of its size, so planes a decode put into textures can be
-// encoded again.
+// `emberwave_texture_from_d3d12_source`, decision D62). An 8-bit plane
+// texture (`EMBERWAVE_PLANE_FORMAT_R8`) serves the decoders and encoders of
+// its context whose pictures have planes of its size, so 8-bit planes a
+// decode put into textures can be encoded again; 16-bit
+// (`EMBERWAVE_PLANE_FORMAT_R16`) plane textures are for decode output only.
 //
 // How the decodes and the caller's reads of a texture are ordered:
 // - On a context of `emberwave_context_create`, emberwave works on a queue
@@ -439,8 +457,9 @@ typedef struct EmberwaveVulkanImage {
   // The `VkImage`.
   uint64_t image;
   // Its `VkFormat`: `VK_FORMAT_B8G8R8A8_UNORM` or
-  // `VK_FORMAT_R8G8B8A8_UNORM` for the picture, `VK_FORMAT_R8_UNORM` for a
-  // plane, `VK_FORMAT_R8G8_UNORM` for Cb and Cr interleaved.
+  // `VK_FORMAT_R8G8B8A8_UNORM` for the picture, `VK_FORMAT_R8_UNORM` or
+  // `VK_FORMAT_R16_UNORM` for a decoded plane, `VK_FORMAT_R8_UNORM` for an
+  // encoded plane, `VK_FORMAT_R8G8_UNORM` for Cb and Cr interleaved.
   uint32_t format;
   // The `VkImageUsageFlags` it was made with.
   uint32_t usage;
@@ -893,8 +912,9 @@ enum EmberwaveStatus emberwave_context_create_vulkan(const struct EmberwaveVulka
 // on: a decode leaves it so, and the caller gives it back so before the next
 // call that uses it. It belongs to the context's queue family, and its
 // usage is `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_TRANSFER_SRC_BIT`
-// and what the decodes need (`VK_IMAGE_USAGE_TRANSFER_DST_BIT` when copies
-// fill it, `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT` when draws fill it).
+// and what the decodes need (for `emberwave_texture_create_plane_with_format`
+// with `EMBERWAVE_PLANE_FORMAT_R16`, `VK_FORMAT_R16_UNORM` and
+// `VK_IMAGE_USAGE_STORAGE_BIT`).
 //
 // # Safety
 //
@@ -936,13 +956,17 @@ enum EmberwaveStatus emberwave_texture_from_vulkan(const struct EmberwaveDecoder
                                                    struct EmberwaveTexture **texture);
 
 // Wraps the caller's own Vulkan image for the Y, Cb or Cr plane of the
-// pictures of `decoder`, as `emberwave_texture_create_plane` makes one:
-// `plane` is `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or
-// `EMBERWAVE_PLANE_CR`. As for `emberwave_texture_from_vulkan`, of the
-// plane's size and in `VK_FORMAT_R8_UNORM`, with
-// `VK_IMAGE_USAGE_TRANSFER_DST_BIT` (to copy the plane in),
-// `VK_IMAGE_USAGE_STORAGE_BIT` (when `EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES`
-// is set, to store directly from the inverse transform), or both.
+// pictures of `decoder`, as `emberwave_texture_create_plane` or
+// `emberwave_texture_create_plane_with_format` makes one: `plane` is
+// `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or `EMBERWAVE_PLANE_CR`. As for
+// `emberwave_texture_from_vulkan`, of the plane's size, in
+// `VK_FORMAT_R8_UNORM` with `VK_IMAGE_USAGE_TRANSFER_DST_BIT` (to copy the
+// plane in), `VK_IMAGE_USAGE_STORAGE_BIT` (when
+// `EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES` is set, to store directly from the
+// inverse transform), or both, or in `VK_FORMAT_R16_UNORM` with
+// `VK_IMAGE_USAGE_STORAGE_BIT` (the decode stores the 16-bit normalised
+// plane into it; requires `EMBERWAVE_CONTEXT_FEATURE_PLANE_R16`, else
+// `EMBERWAVE_STATUS_UNSUPPORTED`).
 //
 // # Safety
 //
@@ -1179,8 +1203,14 @@ enum EmberwaveStatus emberwave_texture_from_d3d12(const struct EmberwaveDecoder 
 // Y, Cb or Cr plane of the pictures of `decoder`, as
 // `emberwave_texture_from_d3d12` does for the picture: `plane` is
 // `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or `EMBERWAVE_PLANE_CR`. As
-// `emberwave_texture_create_plane` makes one, the texture is of the
-// plane's size and `DXGI_FORMAT_R8_UNORM`. Only
+// `emberwave_texture_create_plane` or
+// `emberwave_texture_create_plane_with_format` makes one, the texture is of
+// the plane's size, in `DXGI_FORMAT_R8_UNORM` (which a decode copies the
+// plane into) or `DXGI_FORMAT_R16_UNORM` with
+// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` (`D3D11_BIND_UNORDERED_ACCESS`,
+// which a decode stores the 16-bit normalised plane into; requires
+// `EMBERWAVE_CONTEXT_FEATURE_PLANE_R16`, else
+// `EMBERWAVE_STATUS_UNSUPPORTED`). Only
 // `emberwave_decoder_submit_plane_textures_d3d12` takes it. Pass handles to
 // three distinct underlying Direct3D resources: reusing a handle or passing a
 // `DuplicateHandle` copy for two planes is rejected with
@@ -1563,6 +1593,30 @@ enum EmberwaveStatus emberwave_texture_create_plane(const struct EmberwaveDecode
                                                     uint32_t plane,
                                                     struct EmberwaveTexture **texture);
 
+// Creates a texture that `emberwave_decoder_decode_plane_textures` puts one
+// plane of the pictures of `decoder` into, on the decoder's GPU device, in
+// `format`: `EMBERWAVE_PLANE_FORMAT_R8` (as `emberwave_texture_create_plane`
+// makes) or `EMBERWAVE_PLANE_FORMAT_R16` (for 10-bit and higher-precision
+// decoded planes).
+//
+// `plane` is `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or
+// `EMBERWAVE_PLANE_CR`, and the texture is of its size as
+// `emberwave_decoder_info` gives it, which the GPU can sample and copy from
+// but the CPU cannot read. `EMBERWAVE_PLANE_FORMAT_R16` requires the context
+// to report `EMBERWAVE_CONTEXT_FEATURE_PLANE_R16`, and fails with
+// `EMBERWAVE_STATUS_UNSUPPORTED` otherwise. All three textures passed to a
+// plane-texture decode must share the same format.
+//
+// # Safety
+//
+// `decoder` is a live decoder that no other thread is using. `texture`
+// points to where the new texture is stored; it is set to `NULL` when the
+// call fails.
+enum EmberwaveStatus emberwave_texture_create_plane_with_format(const struct EmberwaveDecoder *decoder,
+                                                                uint32_t plane,
+                                                                uint32_t format,
+                                                                struct EmberwaveTexture **texture);
+
 // Wraps the caller's own Metal texture, `metal`, an `id<MTLTexture>`, for
 // the decodes of `decoder` to put the picture into, as into one of
 // `emberwave_texture_create`'s: a texture of a `CVPixelBuffer` from a
@@ -1602,14 +1656,18 @@ enum EmberwaveStatus emberwave_texture_from_metal(const struct EmberwaveDecoder 
                                                   struct EmberwaveTexture **texture);
 
 // Wraps the caller's own Metal texture, `metal`, for the Y, Cb or Cr plane
-// of the pictures of `decoder`, as `emberwave_texture_create_plane` makes
-// one: `plane` is `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or
-// `EMBERWAVE_PLANE_CR`. As for `emberwave_texture_from_metal`, of the
-// plane's size, in `MTLPixelFormatR8Unorm` and not framebuffer-only; when all
-// three textures of a decode have `MTLTextureUsageShaderWrite`, the decode
-// stores the planes into them from its shaders instead (decision D52). A
-// Metal texture can be wrapped for more than one plane, but a decode refuses
-// it in two of them.
+// of the pictures of `decoder`, as `emberwave_texture_create_plane` or
+// `emberwave_texture_create_plane_with_format` makes one: `plane` is
+// `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or `EMBERWAVE_PLANE_CR`. As for
+// `emberwave_texture_from_metal`, of the plane's size, in
+// `MTLPixelFormatR8Unorm` (not framebuffer-only; when all three textures of
+// a decode have `MTLTextureUsageShaderWrite`, the decode stores the planes
+// into them from its shaders instead, decision D52) or
+// `MTLPixelFormatR16Unorm` with `MTLTextureUsageShaderWrite` (the decode
+// stores the 16-bit normalised plane into it; requires
+// `EMBERWAVE_CONTEXT_FEATURE_PLANE_R16`, else
+// `EMBERWAVE_STATUS_UNSUPPORTED`). A Metal texture can be wrapped for more
+// than one plane, but a decode refuses it in two of them.
 //
 // # Safety
 //
@@ -1663,9 +1721,10 @@ enum EmberwaveStatus emberwave_texture_from_metal_source(const struct EmberwaveE
 // # Safety
 //
 // `texture` is `NULL`, or a texture from `emberwave_texture_create`,
-// `emberwave_texture_create_plane`, or one of the functions that wrap a
-// texture or an image of the caller's (`emberwave_texture_from_*`) that has
-// not been destroyed and that no other thread is using. A Metal texture of
+// `emberwave_texture_create_plane`,
+// `emberwave_texture_create_plane_with_format`, or one of the functions that
+// wrap a texture or an image of the caller's (`emberwave_texture_from_*`) that
+// has not been destroyed and that no other thread is using. A Metal texture of
 // one emberwave made goes with it unless the caller retained it; of one that
 // wraps a texture of the caller's, only emberwave's reference goes.
 void emberwave_texture_destroy(struct EmberwaveTexture *texture);
@@ -1763,25 +1822,31 @@ enum EmberwaveStatus emberwave_decoder_submit_plane_textures_metal(struct Emberw
 
 // Decodes the frame received so far into its Y, Cb and Cr planes in `y`,
 // `cb` and `cr` on the GPU, then waits for the GPU: when this returns,
-// the textures hold the planes, the 8-bit samples of the stream as
-// `emberwave_decoder_decode_yuv` writes them, for the caller's graphics
-// API to read on any queue of the device. The caller converts them to
-// colours itself, with the matrix, range and chroma siting the stream
-// signals (`emberwave_probe_packet`) or that it knows better. In 4:2:0 a
-// chroma sample sits vertically halfway between two rows of luma, and
-// horizontally halfway between two luma samples with
-// `EMBERWAVE_SITING_CENTER`, on the left one with `EMBERWAVE_SITING_LEFT`.
-// The planes never go through CPU memory: on Metal and Vulkan adapters with
-// `EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES`, the decodes store them into the
-// textures from their shaders when all three allow it, and copy them in
-// otherwise (decision D52). Blocks that did not arrive decode as zeros, or
-// are concealed (`emberwave_decoder_set_concealment`).
+// the textures hold the planes, for the caller's graphics API to read on any
+// queue of the device. With `EMBERWAVE_PLANE_FORMAT_R8`, the textures hold
+// the 8-bit samples of the stream as `emberwave_decoder_decode_yuv` writes
+// them; with `EMBERWAVE_PLANE_FORMAT_R16`, the shader stores `[0, 1]` sample
+// values rounded ties-to-even over 65535 directly into the textures on all
+// supported backends. The caller converts the planes to colours itself, with
+// the matrix, range and chroma siting the stream signals
+// (`emberwave_probe_packet`) or that it knows better. In 4:2:0 a chroma sample
+// sits vertically halfway between two rows of luma, and horizontally halfway
+// between two luma samples with `EMBERWAVE_SITING_CENTER`, on the left one
+// with `EMBERWAVE_SITING_LEFT`. The planes never go through CPU memory: on
+// Metal and Vulkan adapters with `EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES`,
+// 8-bit decodes store them into the textures from their shaders when all three
+// allow it, and copy them in otherwise (decision D52), while 16-bit decodes
+// always store directly from the shader. Blocks that did not arrive decode as
+// zeros, or are concealed (`emberwave_decoder_set_concealment`).
 //
 // Each texture is one for that plane, from `emberwave_texture_create_plane`,
+// `emberwave_texture_create_plane_with_format`,
 // `emberwave_texture_from_metal_plane` or
 // `emberwave_texture_from_vulkan_plane`, on a decoder of the same context,
-// picture size and chroma format, and no Vulkan image or Metal texture may
-// serve two planes. Another, a texture of the RGB picture included, gives
+// picture size and chroma format. All three textures must share one plane
+// format (`EMBERWAVE_PLANE_FORMAT_R8` or `EMBERWAVE_PLANE_FORMAT_R16`), and
+// no Vulkan image, Metal texture or Direct3D resource may serve two planes.
+// Another, a texture of the RGB picture included, gives
 // `EMBERWAVE_STATUS_INVALID_ARGUMENT` and leaves the frame to decode, as
 // does a texture shared from Direct3D, which takes
 // `emberwave_decoder_submit_plane_textures_d3d12`. As
@@ -1946,9 +2011,10 @@ enum EmberwaveStatus emberwave_encoder_encode_rgb(struct EmberwaveEncoder *encod
 // picture in CPU memory and into the same bytes (decision D65). The
 // textures are on the encoder's context, with the sizes of what they hold:
 // the caller's, from `emberwave_texture_from_metal_source` or
-// `emberwave_texture_from_vulkan_source`, or from a decode,
-// `emberwave_decoder_decode_texture` and
-// `emberwave_decoder_decode_plane_textures`. Others give
+// `emberwave_texture_from_vulkan_source`, textures of pictures from
+// `emberwave_decoder_decode_texture`, or 8-bit (`EMBERWAVE_PLANE_FORMAT_R8`
+// / `R8Unorm`) plane textures from decodes (16-bit
+// `EMBERWAVE_PLANE_FORMAT_R16` plane textures are not accepted). Others give
 // `EMBERWAVE_STATUS_INVALID_ARGUMENT` before any work on the GPU, textures
 // shared from Direct3D included, which take
 // `emberwave_encoder_encode_textures_d3d12`. A budget too small gives

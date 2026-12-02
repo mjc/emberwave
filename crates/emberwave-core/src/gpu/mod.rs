@@ -30,8 +30,8 @@ pub use context::{
     parse_backends,
 };
 pub use decoder::{
-    Decoder, Frame, FramePlane, PLANE_FORMAT, RgbFrame, StageTimings, TEXTURE_FORMATS, TimedOutput,
-    Timings,
+    Decoder, Frame, FramePlane, PLANE_FORMAT, PLANE_FORMAT_R16, PLANE_FORMATS, RgbFrame,
+    StageTimings, TEXTURE_FORMATS, TimedOutput, Timings,
 };
 pub use encoder::{EncodeStageTimings, EncodeTimings, Encoder, TexturePicture};
 pub use error::GpuError;
@@ -55,7 +55,15 @@ const _: () = {
 pub mod shader_sources {
     /// Coefficient decoding and dequantisation.
     pub const DEQUANT: &str = include_str!("shaders/dequant.wgsl");
-    /// Fast dequantisation storing each quad in one rgba16float/rgba32float
+    /// Fast 16-bit dequantisation. Packed bands are 2×2 quads in storage
+    /// buffers. Not among [`ALL`]: `pack2x16float` needs
+    /// `SHADER_FLOAT16_IN_FLOAT32`.
+    pub const DEQUANT_QUADS: &str = concat!(
+        include_str!("shaders/dequant_quads.wgsl"),
+        include_str!("shaders/dequant_publish_buffer.wgsl"),
+        include_str!("shaders/dequant_main_portable.wgsl"),
+    );
+    /// Same dequantisation, storing each quad in one rgba16float/rgba32float
     /// atlas using subgroup prefix scans. Not among [`ALL`].
     pub const DEQUANT_QUADS_TEX: &str = concat!(
         include_str!("shaders/dequant_quads.wgsl"),
@@ -73,6 +81,12 @@ pub mod shader_sources {
     /// The blocks of detail a frame drawn in part lacks, after the
     /// dequantisation (decision D66).
     pub const CONCEAL: &str = include_str!("shaders/conceal.wgsl");
+    /// Concealment of missing detail blocks on the fast quad-buffer path.
+    pub const CONCEAL_QUADS: &str = concat!(
+        include_str!("shaders/conceal_quads.wgsl"),
+        include_str!("shaders/dequant_publish_buffer.wgsl"),
+        include_str!("shaders/conceal_quads_main.wgsl"),
+    );
     /// Concealment of missing detail blocks on the fast texture-atlas path.
     pub const CONCEAL_QUADS_TEX: &str = concat!(
         include_str!("shaders/conceal_quads.wgsl"),
@@ -92,6 +106,17 @@ pub mod shader_sources {
     pub const IDWT_PLANES: &str = concat!(
         include_str!("shaders/idwt.wgsl"),
         include_str!("shaders/idwt_planes.wgsl")
+    );
+    /// The inverse transform whose last level stores the planes straight into
+    /// three 16-bit normalised textures (`r16unorm`), on devices with
+    /// [`wgpu::Features::TEXTURE_FORMAT_16BIT_NORM`]. Not among the portable
+    /// shaders of [`ALL`]. Levels are 2×2 quads. One workgroup per tile id.
+    /// The neighbour exchange uses workgroup memory, so this variant does not
+    /// need subgroups.
+    pub const IDWT_PLANES_R16: &str = concat!(
+        include_str!("shaders/idwt_quads_lib.wgsl"),
+        include_str!("shaders/idwt_planes_r16.wgsl"),
+        include_str!("shaders/idwt_quads_main.wgsl"),
     );
     /// 64-thread inverse for the fast texture-schedule path (fine levels < 2).
     /// Coefficients and lowpass images are rgba16float textures, and
@@ -168,6 +193,10 @@ pub mod shader_sources {
         include_str!("shaders/idwt_f16.wgsl"),
         include_str!("shaders/idwt_planes.wgsl")
     );
+    pub const IDWT_PLANES_R16_F16: &str = concat!(
+        include_str!("shaders/idwt_f16.wgsl"),
+        include_str!("shaders/idwt_planes_r16.wgsl")
+    );
     /// 8-bit YCbCr planes to RGB.
     pub const YUV2RGB: &str = include_str!("shaders/yuv2rgb.wgsl");
     /// The RGB picture drawn into a texture: a vertex and a fragment shader,
@@ -221,6 +250,13 @@ pub mod shader_sources {
     #[doc(hidden)]
     pub fn texture_shader_without_subgroups(source: &str) -> String {
         super::pipelines::texture_shader_without_subgroups(source)
+    }
+
+    /// Rewrites a direct-store `r8unorm` texture inverse shader to write
+    /// `r16unorm` planes without 8-bit pre-quantisation.
+    #[doc(hidden)]
+    pub fn texture_store_shader_r16(source: &str) -> String {
+        super::pipelines::texture_store_shader_r16(source)
     }
 
     /// Every shader, by name, with its compute entry points.

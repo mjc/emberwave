@@ -9,7 +9,7 @@ use std::borrow::Cow;
 
 use crate::bitstream::ChromaSubsampling;
 
-use super::decoder::PLANE_FORMAT;
+use super::decoder::{PLANE_FORMAT, PLANE_FORMAT_R16};
 use super::error::GpuError;
 use super::shader_sources;
 
@@ -128,7 +128,16 @@ pub(crate) struct QuadStages {
     pub clear: Stage,
 }
 
-/// Fast dequantisation that writes the coefficient atlas. The quad
+pub(crate) fn dequant_quads_stages(device: &wgpu::Device) -> Result<QuadStages, GpuError> {
+    dequant_quad_stages(
+        device,
+        "dequant quads",
+        shader_sources::DEQUANT_QUADS,
+        false,
+    )
+}
+
+/// The fast dequantisation that writes the coefficient atlas. The quad
 /// buffers stay in the layout because the shared shader still declares them.
 pub(crate) fn dequant_quads_tex_stages(
     device: &wgpu::Device,
@@ -165,6 +174,46 @@ fn dequant_quad_stages(
         let [main, clear] =
             create_stages(device, label, source, ["main", "clear_blocks"], &entries);
         QuadStages { main, clear }
+    })
+}
+
+/// The inverse transform stage that stores decoded planes into `r16unorm`
+/// storage textures. Built lazily on first 16-bit plane decode.
+///
+/// `shader_f16` keeps the scalar `f16` pyramid. Otherwise the stage reads and
+/// writes 2×2 quads from storage buffers.
+pub(crate) fn idwt_planes_r16_stage(
+    device: &wgpu::Device,
+    shader_f16: bool,
+) -> Result<Stage, GpuError> {
+    let entries: &[wgpu::BindGroupLayoutEntry] = if shader_f16 {
+        &[
+            storage_entry(0, false),
+            uniform_entry(2),
+            plane_entry(3, PLANE_FORMAT_R16),
+            plane_entry(4, PLANE_FORMAT_R16),
+            plane_entry(5, PLANE_FORMAT_R16),
+            storage_entry(6, false),
+        ]
+    } else {
+        &[
+            storage_entry(0, false),
+            uniform_entry(2),
+            plane_entry(3, PLANE_FORMAT_R16),
+            plane_entry(4, PLANE_FORMAT_R16),
+            plane_entry(5, PLANE_FORMAT_R16),
+            storage_entry(6, false),
+            storage_entry(7, false),
+            storage_entry(9, true),
+        ]
+    };
+    let source = if shader_f16 {
+        shader_sources::IDWT_PLANES_R16_F16
+    } else {
+        shader_sources::IDWT_PLANES_R16
+    };
+    with_error_scope(device, || {
+        create_stage(device, "idwt planes r16", source, entries)
     })
 }
 
@@ -652,53 +701,85 @@ fn prepare_texture_shader_wg128(source: &'static str, shader_f16: bool) -> Cow<'
     }
 }
 
+/// Rewrites a direct-store `r8unorm` texture iDWT shader to write 16-bit
+/// normalised (`r16unorm`) plane textures without 8-bit pre-quantisation.
+pub(crate) fn texture_store_shader_r16(source: &str) -> String {
+    const R8_NORM: &str = "round(clamp(v + vec4<f32>(DC_SHIFT), vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) * (1.0 / 255.0)";
+    const R16_NORM: &str = "clamp(v + vec4<f32>(DC_SHIFT), vec4<f32>(0.0), vec4<f32>(1.0))";
+    let with_fmt = source.replace(
+        "texture_storage_2d<r8unorm, write>",
+        "texture_storage_2d<r16unorm, write>",
+    );
+    debug_assert_ne!(with_fmt, source);
+    let rewritten = with_fmt.replace(R8_NORM, R16_NORM);
+    debug_assert_ne!(rewritten, with_fmt);
+    rewritten
+}
+
 pub(crate) fn idwt_texture_stages(
     device: &wgpu::Device,
+    format: wgpu::TextureFormat,
     shader_f16: bool,
     subgroup_quads: bool,
     texture_wg128: bool,
 ) -> Result<TextureStages, GpuError> {
+    let is_r16 = format == PLANE_FORMAT_R16;
+    let label_tag = if is_r16 { "r16" } else { "r8" };
+    let build_std = |base: &'static str, f16_count: Option<usize>| -> Cow<'static, str> {
+        let with_fmt: Cow<'static, str> = if is_r16 {
+            texture_store_shader_r16(base).into()
+        } else {
+            base.into()
+        };
+        let with_f16: Cow<'static, str> = match (shader_f16, f16_count) {
+            (true, Some(count)) => texture_shader_with_native_f16(&with_fmt, count).into(),
+            _ => with_fmt,
+        };
+        if subgroup_quads {
+            with_f16
+        } else {
+            texture_shader_without_subgroups(&with_f16).into()
+        }
+    };
+    let build_wg128 = |base: &'static str| -> Cow<'static, str> {
+        let with_fmt: Cow<'static, str> = if is_r16 {
+            texture_store_shader_r16(base).into()
+        } else {
+            base.into()
+        };
+        if shader_f16 {
+            texture_shader_wg128_with_native_f16(&with_fmt).into()
+        } else {
+            with_fmt
+        }
+    };
     let l1_source = if texture_wg128 {
-        prepare_texture_shader_wg128(shader_sources::IDWT_TEX_L1_WG128_R8, shader_f16)
+        build_wg128(shader_sources::IDWT_TEX_L1_WG128_R8)
     } else {
-        prepare_texture_shader(
-            shader_sources::IDWT_SUBGROUP_TEX_L1_R8,
-            shader_f16.then_some(820),
-            subgroup_quads,
-        )
+        build_std(shader_sources::IDWT_SUBGROUP_TEX_L1_R8, Some(820))
     };
     let plane_y_ll_source = if texture_wg128 {
-        prepare_texture_shader_wg128(shader_sources::IDWT_PLANE_Y_LL_WG128_R8, shader_f16)
+        build_wg128(shader_sources::IDWT_PLANE_Y_LL_WG128_R8)
     } else {
-        prepare_texture_shader(
-            shader_sources::IDWT_PLANE_Y_LL_R8,
-            shader_f16.then_some(420),
-            subgroup_quads,
-        )
+        build_std(shader_sources::IDWT_PLANE_Y_LL_R8, Some(420))
     };
-    let plane_y_lh_source = texture_wg128.then(|| {
-        prepare_texture_shader_wg128(shader_sources::IDWT_PLANE_Y_LH_WG128_R8, shader_f16)
-    });
+    let plane_y_lh_source =
+        texture_wg128.then(|| build_wg128(shader_sources::IDWT_PLANE_Y_LH_WG128_R8));
     let plane_y_full_source = if texture_wg128 {
-        prepare_texture_shader_wg128(shader_sources::IDWT_PLANE_Y_FULL_WG128_R8, shader_f16)
+        build_wg128(shader_sources::IDWT_PLANE_Y_FULL_WG128_R8)
     } else {
-        prepare_texture_shader(
-            shader_sources::IDWT_PLANE_Y_FULL_R8,
-            shader_f16.then_some(820),
-            subgroup_quads,
-        )
+        build_std(shader_sources::IDWT_PLANE_Y_FULL_R8, Some(820))
     };
-    let tex_source = (!texture_wg128).then(|| {
-        prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX_R8, None, subgroup_quads)
-    });
+    let tex_source =
+        (!texture_wg128).then(|| build_std(shader_sources::IDWT_SUBGROUP_TEX_R8, None));
     with_error_scope(device, || {
         let l1_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("idwt texture r8 l1"),
+            label: Some(&format!("idwt texture {label_tag} l1")),
             source: wgpu::ShaderSource::Wgsl(l1_source),
         });
         let tex_module = tex_source.map(|source| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("idwt texture r8"),
+                label: Some(&format!("idwt texture {label_tag}")),
                 source: wgpu::ShaderSource::Wgsl(source),
             })
         });
@@ -706,7 +787,7 @@ pub(crate) fn idwt_texture_stages(
         let ll_out = create_stage_with_module(
             device,
             &l1_module,
-            "idwt texture r8 ll",
+            &format!("idwt texture {label_tag} ll"),
             "main_ll_out",
             &[
                 uniform_entry(2),
@@ -720,7 +801,7 @@ pub(crate) fn idwt_texture_stages(
         let plane = create_stage_with_module(
             device,
             plane_module,
-            "idwt texture r8 plane",
+            &format!("idwt texture {label_tag} plane"),
             if texture_wg128 {
                 "main_plane_store"
             } else {
@@ -728,9 +809,9 @@ pub(crate) fn idwt_texture_stages(
             },
             &[
                 uniform_entry(2),
-                plane_entry(3, PLANE_FORMAT),
-                plane_entry(4, PLANE_FORMAT),
-                plane_entry(5, PLANE_FORMAT),
+                plane_entry(3, format),
+                plane_entry(4, format),
+                plane_entry(5, format),
                 storage_entry(9, true),
                 sampled_array_entry(10),
                 sampled_array_entry(11),
@@ -739,9 +820,9 @@ pub(crate) fn idwt_texture_stages(
         );
         let mixed_entries = [
             uniform_entry(2),
-            plane_entry(3, PLANE_FORMAT),
-            plane_entry(4, PLANE_FORMAT),
-            plane_entry(5, PLANE_FORMAT),
+            plane_entry(3, format),
+            plane_entry(4, format),
+            plane_entry(5, format),
             storage_entry(9, true),
             sampled_array_entry(10),
             sampled_array_entry(11),
@@ -751,13 +832,13 @@ pub(crate) fn idwt_texture_stages(
         let mixed = create_stage_with_module(
             device,
             &l1_module,
-            "idwt texture r8",
+            &format!("idwt texture {label_tag}"),
             "main",
             &mixed_entries,
         );
         let plane_y_entries = [
             uniform_entry(2),
-            plane_entry(3, PLANE_FORMAT),
+            plane_entry(3, format),
             storage_entry(9, true),
             sampled_array_entry(10),
             sampled_array_entry(11),
@@ -766,7 +847,7 @@ pub(crate) fn idwt_texture_stages(
         let plane_y = create_stage_with_module(
             device,
             plane_module,
-            "idwt texture r8 plane y",
+            &format!("idwt texture {label_tag} plane y"),
             if texture_wg128 {
                 "main_plane_y_store"
             } else {
@@ -775,13 +856,13 @@ pub(crate) fn idwt_texture_stages(
             &plane_y_entries,
         );
         let plane_y_ll_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("idwt texture r8 plane y ll"),
+            label: Some(&format!("idwt texture {label_tag} plane y ll")),
             source: wgpu::ShaderSource::Wgsl(plane_y_ll_source),
         });
         let plane_y_ll = create_stage_with_module(
             device,
             &plane_y_ll_module,
-            "idwt texture r8 plane y ll",
+            &format!("idwt texture {label_tag} plane y ll"),
             "main",
             &plane_y_entries,
         );
@@ -789,7 +870,7 @@ pub(crate) fn idwt_texture_stages(
             create_stage_with_module(
                 device,
                 &plane_y_ll_module,
-                "idwt texture r8 l1 ll mixed",
+                &format!("idwt texture {label_tag} l1 ll mixed"),
                 "main_l1_mixed_store",
                 &mixed_entries,
             )
@@ -797,20 +878,20 @@ pub(crate) fn idwt_texture_stages(
         let (plane_y_lh, l1_lh_mixed) = match plane_y_lh_source {
             Some(source) => {
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("idwt texture r8 plane y lh"),
+                    label: Some(&format!("idwt texture {label_tag} plane y lh")),
                     source: wgpu::ShaderSource::Wgsl(source),
                 });
                 let y_lh = create_stage_with_module(
                     device,
                     &module,
-                    "idwt texture r8 plane y lh",
+                    &format!("idwt texture {label_tag} plane y lh"),
                     "main",
                     &plane_y_entries,
                 );
                 let l1_lh = create_stage_with_module(
                     device,
                     &module,
-                    "idwt texture r8 l1 lh mixed",
+                    &format!("idwt texture {label_tag} l1 lh mixed"),
                     "main_l1_mixed_store",
                     &mixed_entries,
                 );
@@ -819,13 +900,13 @@ pub(crate) fn idwt_texture_stages(
             None => (None, None),
         };
         let plane_y_full_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("idwt texture r8 plane y full"),
+            label: Some(&format!("idwt texture {label_tag} plane y full")),
             source: wgpu::ShaderSource::Wgsl(plane_y_full_source),
         });
         let plane_y_full = create_stage_with_module(
             device,
             &plane_y_full_module,
-            "idwt texture r8 plane y full",
+            &format!("idwt texture {label_tag} plane y full"),
             "main",
             &plane_y_entries,
         );
@@ -833,7 +914,7 @@ pub(crate) fn idwt_texture_stages(
             create_stage_with_module(
                 device,
                 &plane_y_full_module,
-                "idwt texture r8 l1 full mixed",
+                &format!("idwt texture {label_tag} l1 full mixed"),
                 "main_l1_mixed_store",
                 &mixed_entries,
             )
@@ -1117,26 +1198,27 @@ pub(crate) fn conceal_stage(device: &wgpu::Device) -> Result<Stage, GpuError> {
     })
 }
 
-/// Concealment stage for the fast texture-atlas dequantisation path.
-pub(crate) fn conceal_quads_tex_stage(device: &wgpu::Device) -> Result<Stage, GpuError> {
-    with_error_scope(device, || {
-        create_stage(
-            device,
-            "conceal quads tex",
-            shader_sources::CONCEAL_QUADS_TEX,
-            &[
-                storage_entry(0, true),
-                storage_entry(1, false),
-                uniform_entry(2),
-                uniform_entry(3),
-                storage_entry(4, true),
-                storage_entry(7, false),
-                storage_entry(8, false),
-                storage_array_entry(10, wgpu::TextureFormat::Rgba16Float),
-                storage_array_entry(11, wgpu::TextureFormat::Rgba32Float),
-            ],
-        )
-    })
+/// Concealment stage for the fast quad/atlas dequantisation path.
+pub(crate) fn conceal_quads_stage(device: &wgpu::Device, atlas: bool) -> Result<Stage, GpuError> {
+    let (label, source) = if atlas {
+        ("conceal quads tex", shader_sources::CONCEAL_QUADS_TEX)
+    } else {
+        ("conceal quads", shader_sources::CONCEAL_QUADS)
+    };
+    let mut entries = vec![
+        storage_entry(0, true),
+        storage_entry(1, false),
+        uniform_entry(2),
+        uniform_entry(3),
+        storage_entry(4, true),
+        storage_entry(7, false),
+        storage_entry(8, false),
+    ];
+    if atlas {
+        entries.push(storage_array_entry(10, wgpu::TextureFormat::Rgba16Float));
+        entries.push(storage_array_entry(11, wgpu::TextureFormat::Rgba32Float));
+    }
+    with_error_scope(device, || create_stage(device, label, source, &entries))
 }
 
 /// The entry points of `rate.wgsl`, which share one bind group layout.
@@ -1320,7 +1402,7 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// A plane's texture that `idwt_planes.wgsl` stores into.
+/// A plane's texture that `idwt_planes.wgsl` or `idwt_planes_r16.wgsl` stores into.
 fn plane_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,

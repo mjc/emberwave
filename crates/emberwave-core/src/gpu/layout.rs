@@ -1017,6 +1017,75 @@ impl TransformLevel {
         Self::build(layout, buffers, level, false)
     }
 
+    /// Parameters for the fast 16-bit inverse, which reads and writes 2×2 quads.
+    ///
+    /// `pad[0]` is the input [`QuadStorage`]. `is_plane` is 1 for a final
+    /// r16 plane, 2 for an fp16 quad image, 3 for an f32 quad image, and 0
+    /// for a scalar pyramid image. `pad[1]` is the quad-buffer offset of a
+    /// quad image. These buffers are not the ones the portable inverse binds.
+    pub(crate) fn for_quads(layout: &FrameLayout, buffers: &BufferLayout, level: usize) -> Self {
+        let (band_width, band_height) = layout.level_size(level);
+        let mut params = LevelParams {
+            band_width,
+            band_height,
+            image_width: 2 * band_width,
+            image_height: 2 * band_height,
+            ..LevelParams::zeroed()
+        };
+        let mut components = 0;
+        for component in Component::ALL {
+            if level < layout.finest_level(component) {
+                continue;
+            }
+            let storage = buffers.quad_storage(component, level);
+            let comp = &mut params.comps[component.index()];
+            comp.band_offset = Band::ALL.map(|band| match storage {
+                QuadStorage::Scalar => buffers
+                    .band_offset(component, level, band)
+                    .expect("the level exists for this component"),
+                QuadStorage::Fp16 | QuadStorage::F32 => buffers
+                    .quad_offset(component, level, band)
+                    .expect("a packed level has quad space"),
+            });
+            comp.pad[0] = u32::from(storage as u8);
+            comp.pad[2] = u32::try_from(component.index()).unwrap_or(0);
+            if level == layout.finest_level(component) {
+                let (width, height) = layout.plane_size(component);
+                comp.image_offset = buffers.packed_offsets[component.index()];
+                comp.image_stride = buffers.packed_strides[component.index()];
+                comp.plane_width = width;
+                comp.plane_height = height;
+                comp.is_plane = 1;
+            } else {
+                comp.plane_width = 2 * band_width;
+                comp.plane_height = 2 * band_height;
+                match buffers.quad_storage(component, level - 1) {
+                    QuadStorage::Scalar => {
+                        comp.image_offset = buffers
+                            .band_offset(component, level - 1, Band::Ll)
+                            .expect("the next finer level exists");
+                        comp.image_stride = 2 * band_width;
+                        comp.is_plane = 0;
+                    }
+                    QuadStorage::Fp16 => {
+                        comp.is_plane = 2;
+                        comp.pad[1] = buffers
+                            .quad_offset(component, level - 1, Band::Ll)
+                            .expect("the next finer level is packed");
+                    }
+                    QuadStorage::F32 => {
+                        comp.is_plane = 3;
+                        comp.pad[1] = buffers
+                            .quad_offset(component, level - 1, Band::Ll)
+                            .expect("the next finer level is packed");
+                    }
+                }
+            }
+            components += 1;
+        }
+        Self { params, components }
+    }
+
     /// Parameters for `idwt_f16.wgsl`, which stores every intermediate image
     /// as one f16 sample in `ll_f16`.
     pub(crate) fn with_f16_lowpass(
@@ -1508,6 +1577,12 @@ mod tests {
         assert!(buffers.quad_offset(Component::Y, 4, Band::Ll).is_none());
         assert_eq!(buffers.quad_offset(Component::Y, 0, Band::Ll), Some(0));
 
+        let level4 = TransformLevel::for_quads(&layout, &buffers, 4);
+        assert_eq!(level4.params.comps[0].pad[0], QuadStorage::Scalar as u32);
+        assert_eq!(level4.params.comps[0].is_plane, 3);
+        let level0 = TransformLevel::for_quads(&layout, &buffers, 0);
+        assert_eq!(level0.params.comps[0].is_plane, 1);
+        assert_eq!(level0.params.comps[0].pad[0], QuadStorage::Fp16 as u32);
         // The portable parameters still describe the f32 pyramid.
         let portable = TransformLevel::new(&layout, &buffers, 2);
         assert_eq!(portable.params.comps[0].is_plane, 0);
