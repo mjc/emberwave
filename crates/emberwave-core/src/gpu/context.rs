@@ -857,6 +857,14 @@ impl ConcealPipeline {
         let slot = if atlas { &self.quads_tex } else { &self.quads };
         cached(slot, || conceal_quads_stage(device, cache, atlas))
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_compiled(&self) -> bool {
+        self.pyramid
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
 }
 
 /// A context's pipelines for RGB pictures, shared by its encoders and built

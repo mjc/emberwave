@@ -4294,3 +4294,53 @@ fn vulkan_pipeline_cache_file_roundtrip_and_fallback() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn vulkan_set_concealment_prewarms_pipeline_cache() {
+    use emberwave_core::bitstream::ChromaSubsampling;
+    use emberwave_core::gpu::{Decoder, GpuContext, GpuOptions};
+
+    let _guard = ONE_AT_A_TIME.lock().unwrap();
+    let options = GpuOptions::from_env().unwrap_or_default();
+    let Ok(base) = GpuContext::new(&options) else {
+        let required = std::env::var_os("EMBERWAVE_REQUIRE_GPU").is_some_and(|v| !v.is_empty());
+        assert!(!required, "a GPU is required but none is available");
+        return;
+    };
+    if !base
+        .device()
+        .features()
+        .contains(wgpu::Features::PIPELINE_CACHE)
+    {
+        return;
+    }
+    let context = attach_vulkan_pipeline_cache(base, None);
+    let mut decoder = Decoder::new(&context, 192, 136, ChromaSubsampling::Yuv420).expect("decoder");
+    let before = context
+        .pipeline_cache()
+        .and_then(wgpu::PipelineCache::get_data)
+        .unwrap_or_default();
+    decoder.set_concealment(true);
+    let after = context
+        .pipeline_cache()
+        .and_then(wgpu::PipelineCache::get_data)
+        .unwrap_or_default();
+    // Drivers that serialize pipeline binaries into `VkPipelineCache` grow the
+    // cache beyond its header during `Decoder::new`; software drivers such as
+    // lavapipe return only the fixed-size header (96 bytes).
+    if before.len() > 128 {
+        assert!(
+            after.len() > before.len(),
+            "expected set_concealment(true) to cache conceal.wgsl pipeline (before={}, after={})",
+            before.len(),
+            after.len()
+        );
+    } else {
+        assert!(
+            !after.is_empty() && after.len() >= before.len(),
+            "expected valid pipeline cache data after set_concealment(true) (before={}, after={})",
+            before.len(),
+            after.len()
+        );
+    }
+}

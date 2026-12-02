@@ -1815,10 +1815,23 @@ impl Decoder {
     /// of a still game frame came out as the whole frame, 3 to 4 dB of luma
     /// PSNR above the zeros, and those of the same picture moving by one to
     /// eight pixels a frame within 0.03 dB of the zeros (D66 has the table).
-    /// The first frame that conceals compiles the pass, if no decoder of the
-    /// context did.
+    /// Turning concealment on compiles the pass right away if no decoder of the
+    /// context already has, so the first partial frame does not stall on
+    /// shader compilation.
     pub fn set_concealment(&mut self, on: bool) {
         self.concealment = on;
+        if on {
+            let _ = self
+                .conceal_pipeline
+                .get(&self.device, self.pipeline_cache.as_ref());
+            if self.fast.is_some() {
+                let _ = self.conceal_pipeline.get_quads(
+                    &self.device,
+                    self.pipeline_cache.as_ref(),
+                    self.texture_idwt,
+                );
+            }
+        }
     }
 
     /// Whether frames drawn in part conceal what they lack
@@ -7139,6 +7152,37 @@ mod tests {
             .expect("poll");
         assert_eq!(locks.load(Ordering::SeqCst), frames);
         assert_eq!(unlocks.load(Ordering::SeqCst), frames);
+    }
+
+    #[test]
+    fn set_concealment_prewarms_pipeline_when_enabled() {
+        let context = match GpuContext::new(&crate::gpu::GpuOptions::from_env().unwrap_or_default())
+        {
+            Ok(context) => context,
+            Err(error) => {
+                let required =
+                    std::env::var_os("EMBERWAVE_REQUIRE_GPU").is_some_and(|v| !v.is_empty());
+                assert!(
+                    !required,
+                    "a GPU is required but none is available: {error}"
+                );
+                eprintln!("no GPU available, skipping: {error}");
+                return;
+            }
+        };
+        let mut decoder =
+            Decoder::new(&context, 192, 136, ChromaSubsampling::Yuv420).expect("decoder");
+        assert!(!decoder.concealment());
+        assert!(!decoder.conceal_pipeline.is_compiled());
+        assert!(decoder.conceal.is_none());
+
+        decoder.set_concealment(false);
+        assert!(!decoder.conceal_pipeline.is_compiled());
+
+        decoder.set_concealment(true);
+        assert!(decoder.concealment());
+        assert!(decoder.conceal_pipeline.is_compiled());
+        assert!(decoder.conceal.is_none());
     }
 
     fn read_r16(context: &GpuContext, texture: &wgpu::Texture) -> Vec<u16> {
