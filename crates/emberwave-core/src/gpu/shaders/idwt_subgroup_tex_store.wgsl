@@ -5,6 +5,8 @@
 @group(0) @binding(4) var plane_cb: texture_storage_2d<r8unorm, write>;
 @group(0) @binding(5) var plane_cr: texture_storage_2d<r8unorm, write>;
 
+// Pre-round to k / 255.0 so hardware r8unorm textureStore matches pack_unorm8_4
+// byte-for-byte on half-integer ties across Metal and Vulkan (decision D52).
 fn plane_norm(v: vec4<f32>) -> vec4<f32> {
     return round(clamp(v + vec4<f32>(DC_SHIFT), vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) * (1.0 / 255.0);
 }

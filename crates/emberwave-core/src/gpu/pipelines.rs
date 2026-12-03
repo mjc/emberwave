@@ -26,22 +26,14 @@ pub(crate) struct Pipelines {
     pub dequant: Stage,
     pub dequant_clear: Stage,
     pub idwt: Stage,
-    /// The inverse transform that stores the planes into textures, on a
-    /// device that can (decision D52).
-    pub idwt_planes: Option<Stage>,
     pub yuv2rgb: Stage,
 }
 
 impl Pipelines {
-    /// The decoder's pipelines, with `idwt_planes` if `plane_stores`: the
-    /// device must have the adapter's own format features then, and take
-    /// [`PLANE_FORMAT`] as a storage texture. A device that fails to build
-    /// it decodes with the copies.
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        plane_stores: bool,
-        shader_f16: bool,
-    ) -> Result<Self, GpuError> {
+    /// The decoder's core pipelines. The fallback buffer-pyramid plane-store
+    /// stage is built lazily by [`idwt_planes_stage`] only when a decoder runs
+    /// without the texture inverse.
+    pub(crate) fn new(device: &wgpu::Device, shader_f16: bool) -> Result<Self, GpuError> {
         let idwt_entries: &[wgpu::BindGroupLayoutEntry] = if shader_f16 {
             &[
                 storage_entry(0, false),
@@ -61,7 +53,7 @@ impl Pipelines {
         } else {
             shader_sources::IDWT
         };
-        let mut pipelines = with_error_scope(device, || {
+        with_error_scope(device, || {
             let [dequant, dequant_clear] = create_stages(
                 device,
                 "dequant",
@@ -79,7 +71,6 @@ impl Pipelines {
                 dequant,
                 dequant_clear,
                 idwt: create_stage(device, "idwt", idwt_source, idwt_entries),
-                idwt_planes: None,
                 yuv2rgb: create_stage(
                     device,
                     "yuv2rgb",
@@ -91,38 +82,41 @@ impl Pipelines {
                     ],
                 ),
             }
-        })?;
-        if plane_stores {
-            let plane_entries: &[wgpu::BindGroupLayoutEntry] = if shader_f16 {
-                &[
-                    storage_entry(0, false),
-                    uniform_entry(2),
-                    plane_entry(3, PLANE_FORMAT),
-                    plane_entry(4, PLANE_FORMAT),
-                    plane_entry(5, PLANE_FORMAT),
-                    storage_entry(6, false),
-                ]
-            } else {
-                &[
-                    storage_entry(0, false),
-                    uniform_entry(2),
-                    plane_entry(3, PLANE_FORMAT),
-                    plane_entry(4, PLANE_FORMAT),
-                    plane_entry(5, PLANE_FORMAT),
-                ]
-            };
-            let plane_source = if shader_f16 {
-                shader_sources::IDWT_PLANES_F16
-            } else {
-                shader_sources::IDWT_PLANES
-            };
-            pipelines.idwt_planes = with_error_scope(device, || {
-                create_stage(device, "idwt planes", plane_source, plane_entries)
-            })
-            .ok();
-        }
-        Ok(pipelines)
+        })
     }
+}
+
+/// The fallback buffer-pyramid inverse transform that stores planes into
+/// `r8unorm` textures on a device that supports it (decision D52). Returns
+/// `None` if building the stage fails so callers can keep copying planes.
+pub(crate) fn idwt_planes_stage(device: &wgpu::Device, shader_f16: bool) -> Option<Stage> {
+    let plane_entries: &[wgpu::BindGroupLayoutEntry] = if shader_f16 {
+        &[
+            storage_entry(0, false),
+            uniform_entry(2),
+            plane_entry(3, PLANE_FORMAT),
+            plane_entry(4, PLANE_FORMAT),
+            plane_entry(5, PLANE_FORMAT),
+            storage_entry(6, false),
+        ]
+    } else {
+        &[
+            storage_entry(0, false),
+            uniform_entry(2),
+            plane_entry(3, PLANE_FORMAT),
+            plane_entry(4, PLANE_FORMAT),
+            plane_entry(5, PLANE_FORMAT),
+        ]
+    };
+    let plane_source = if shader_f16 {
+        shader_sources::IDWT_PLANES_F16
+    } else {
+        shader_sources::IDWT_PLANES
+    };
+    with_error_scope(device, || {
+        create_stage(device, "idwt planes", plane_source, plane_entries)
+    })
+    .ok()
 }
 
 /// The fast-path dequantisation, main and clear, sharing one bind group layout.

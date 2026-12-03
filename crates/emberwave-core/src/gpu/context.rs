@@ -8,7 +8,7 @@ use super::decoder::PLANE_FORMAT;
 use super::pipelines::{
     CoarseTextureStages, EncoderPipelines, PackedTextureStages, Pipelines, RgbStages, Stage,
     TextureStages, conceal_quads_tex_stage, conceal_stage, idwt_packed_texture_stages,
-    idwt_texture_coarse_stages, idwt_texture_stages, with_error_scope,
+    idwt_planes_stage, idwt_texture_coarse_stages, idwt_texture_stages, with_error_scope,
 };
 use super::resources::CachedUmaAllocator;
 
@@ -175,6 +175,7 @@ pub struct GpuContext {
     /// Built on first use, shared by every clone of the context: the
     /// decoder's and the encoder's, so that neither compiles the other's.
     pipelines: Arc<Mutex<Option<Arc<Pipelines>>>>,
+    idwt_planes: Arc<Mutex<Option<Option<Arc<Stage>>>>>,
     encoder_pipelines: Arc<Mutex<Option<Arc<EncoderPipelines>>>>,
     /// The encoders' pipelines for RGB pictures, built when one first takes
     /// one (decision D65).
@@ -409,6 +410,7 @@ impl GpuContext {
             native_f16,
             subgroup_quads,
             pipelines: Arc::default(),
+            idwt_planes: Arc::default(),
             encoder_pipelines: Arc::default(),
             rgb_pipelines: RgbPipelines::default(),
             conceal_pipeline: ConcealPipeline::default(),
@@ -535,8 +537,26 @@ impl GpuContext {
     /// asked for.
     pub(crate) fn pipelines(&self) -> Result<Arc<Pipelines>, GpuError> {
         cached(&self.pipelines, || {
-            Pipelines::new(&self.device, self.plane_stores, self.shader_f16)
+            Pipelines::new(&self.device, self.shader_f16)
         })
+    }
+
+    /// The fallback buffer-pyramid plane-store pipeline, built lazily only for
+    /// decoders that run without the texture inverse.
+    pub(crate) fn idwt_planes_pipeline(&self) -> Option<Arc<Stage>> {
+        if !self.plane_stores {
+            return None;
+        }
+        let mut slot = self
+            .idwt_planes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
+        }
+        let built = idwt_planes_stage(&self.device, self.shader_f16).map(Arc::new);
+        *slot = Some(built.clone());
+        built
     }
 
     /// The encoder's compute pipelines, compiled the first time they are

@@ -172,6 +172,13 @@ pub const EMBERWAVE_CONTEXT_KIND_VULKAN: u32 = 2;
 /// the adapter the caller named, for textures it shares.
 pub const EMBERWAVE_CONTEXT_KIND_D3D12: u32 = 3;
 
+/// Bit flag in `EmberwaveContextInfo.features` indicating that decoders on the
+/// context can store 8-bit decoded planes directly into storage-capable plane
+/// textures (`VK_IMAGE_USAGE_STORAGE_BIT` on Vulkan,
+/// `MTLTextureUsageShaderWrite` on Metal) instead of copying from a packed
+/// buffer.
+pub const EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES: u32 = 1 << 1;
+
 /// The ITU-R BT.601 matrix.
 pub const EMBERWAVE_MATRIX_BT601: u32 = 0;
 /// The ITU-R BT.709 matrix.
@@ -315,6 +322,9 @@ pub struct EmberwaveContextInfo {
     pub device_id: u32,
     /// An `EMBERWAVE_CONTEXT_KIND_*` value: which call made the context.
     pub kind: u32,
+    /// Optional features supported by the context: `EMBERWAVE_CONTEXT_FEATURE_*`
+    /// flags combined with `|`, or 0.
+    pub features: u32,
 }
 
 /// What a decoder has received of the frame it is assembling, from
@@ -932,7 +942,7 @@ versioned!(
     EmberwaveVulkanImage { first_ends_with: user: *mut c_void, ends_with: user: *mut c_void },
     EmberwaveVulkanSync { first_ends_with: signal_value: u64, ends_with: end_query: u32 },
     EmberwaveD3D12Sync { first_ends_with: signal_value: u64, ends_with: signal_value: u64 },
-    EmberwaveContextInfo { first_ends_with: kind: u32, ends_with: kind: u32 },
+    EmberwaveContextInfo { first_ends_with: kind: u32, ends_with: features: u32 },
     EmberwaveReception {
         first_ends_with: has_start_of_frame: u32,
         ends_with: has_start_of_frame: u32
@@ -2276,8 +2286,10 @@ pub unsafe extern "C" fn emberwave_texture_from_vulkan(
 /// pictures of `decoder`, as `emberwave_texture_create_plane` makes one:
 /// `plane` is `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or
 /// `EMBERWAVE_PLANE_CR`. As for `emberwave_texture_from_vulkan`, of the
-/// plane's size, in `VK_FORMAT_R8_UNORM` and with
-/// `VK_IMAGE_USAGE_TRANSFER_DST_BIT`, which copies the plane into it.
+/// plane's size and in `VK_FORMAT_R8_UNORM`, with
+/// `VK_IMAGE_USAGE_TRANSFER_DST_BIT` (to copy the plane in),
+/// `VK_IMAGE_USAGE_STORAGE_BIT` (when `EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES`
+/// is set, to store directly from the inverse transform), or both.
 ///
 /// # Safety
 ///
@@ -3657,8 +3669,26 @@ mod vulkan {
         let chain = features
             .add_to_device_create(vk::DeviceCreateInfo::default())
             .p_next;
+        let mut core_features = features.get_core();
+        if descriptor
+            .required_features
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        {
+            // wgpu-hal leaves `shaderStorageImageExtendedFormats` disabled in
+            // its device-feature table, even though Naga emits
+            // `OpCapability StorageImageExtendedFormats` for `r8unorm` (and
+            // `r16unorm`) storage textures. Request it when the physical
+            // device supports it so callers' Vulkan devices stay compliant.
+            let raw_instance = hal.shared_instance().raw_instance();
+            // SAFETY: `hal.raw_physical_device()` belongs to `raw_instance`.
+            let supported =
+                unsafe { raw_instance.get_physical_device_features(hal.raw_physical_device()) };
+            if supported.shader_storage_image_extended_formats == vk::TRUE {
+                core_features.shader_storage_image_extended_formats = vk::TRUE;
+            }
+        }
         let mut features2 =
-            Box::new(vk::PhysicalDeviceFeatures2::default().features(features.get_core()));
+            Box::new(vk::PhysicalDeviceFeatures2::default().features(core_features));
         features2.p_next = chain.cast_mut();
         let pointer = std::ptr::from_ref::<vk::PhysicalDeviceFeatures2<'static>>(&features2).cast();
         Ok(EmberwaveVulkanRequirements {
@@ -5190,6 +5220,11 @@ pub unsafe extern "C" fn emberwave_context_info(
             } else {
                 EMBERWAVE_CONTEXT_KIND_OWN
             },
+            features: if context.context.stores_planes() {
+                EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES
+            } else {
+                0
+            },
             ..Default::default()
         };
         // SAFETY: as the caller promises.
@@ -6321,10 +6356,11 @@ fn require_shared_queue(decoder: &EmberwaveDecoder) -> Result<(), Failure> {
 /// chroma sample sits vertically halfway between two rows of luma, and
 /// horizontally halfway between two luma samples with
 /// `EMBERWAVE_SITING_CENTER`, on the left one with `EMBERWAVE_SITING_LEFT`.
-/// The planes never go through CPU memory: on Metal the decodes store them
-/// into the textures from their shaders when all three allow it, and copy
-/// them in otherwise (decision D52). Blocks that did not arrive decode as
-/// zeros, or are concealed (`emberwave_decoder_set_concealment`).
+/// The planes never go through CPU memory: on Metal and Vulkan adapters with
+/// `EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES`, the decodes store them into the
+/// textures from their shaders when all three allow it, and copy them in
+/// otherwise (decision D52). Blocks that did not arrive decode as zeros, or
+/// are concealed (`emberwave_decoder_set_concealment`).
 ///
 /// Each texture is one for that plane, from `emberwave_texture_create_plane`,
 /// `emberwave_texture_from_metal_plane` or

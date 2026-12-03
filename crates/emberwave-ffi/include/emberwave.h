@@ -108,6 +108,13 @@
 // the adapter the caller named, for textures it shares.
 #define EMBERWAVE_CONTEXT_KIND_D3D12 3
 
+// Bit flag in `EmberwaveContextInfo.features` indicating that decoders on the
+// context can store 8-bit decoded planes directly into storage-capable plane
+// textures (`VK_IMAGE_USAGE_STORAGE_BIT` on Vulkan,
+// `MTLTextureUsageShaderWrite` on Metal) instead of copying from a packed
+// buffer.
+#define EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES (1 << 1)
+
 // The ITU-R BT.601 matrix.
 #define EMBERWAVE_MATRIX_BT601 0
 
@@ -546,6 +553,9 @@ typedef struct EmberwaveContextInfo {
   uint32_t device_id;
   // An `EMBERWAVE_CONTEXT_KIND_*` value: which call made the context.
   uint32_t kind;
+  // Optional features supported by the context: `EMBERWAVE_CONTEXT_FEATURE_*`
+  // flags combined with `|`, or 0.
+  uint32_t features;
 } EmberwaveContextInfo;
 
 // The sizes of the planes a decoder writes or an encoder reads.
@@ -929,8 +939,10 @@ enum EmberwaveStatus emberwave_texture_from_vulkan(const struct EmberwaveDecoder
 // pictures of `decoder`, as `emberwave_texture_create_plane` makes one:
 // `plane` is `EMBERWAVE_PLANE_Y`, `EMBERWAVE_PLANE_CB` or
 // `EMBERWAVE_PLANE_CR`. As for `emberwave_texture_from_vulkan`, of the
-// plane's size, in `VK_FORMAT_R8_UNORM` and with
-// `VK_IMAGE_USAGE_TRANSFER_DST_BIT`, which copies the plane into it.
+// plane's size and in `VK_FORMAT_R8_UNORM`, with
+// `VK_IMAGE_USAGE_TRANSFER_DST_BIT` (to copy the plane in),
+// `VK_IMAGE_USAGE_STORAGE_BIT` (when `EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES`
+// is set, to store directly from the inverse transform), or both.
 //
 // # Safety
 //
@@ -1759,10 +1771,11 @@ enum EmberwaveStatus emberwave_decoder_submit_plane_textures_metal(struct Emberw
 // chroma sample sits vertically halfway between two rows of luma, and
 // horizontally halfway between two luma samples with
 // `EMBERWAVE_SITING_CENTER`, on the left one with `EMBERWAVE_SITING_LEFT`.
-// The planes never go through CPU memory: on Metal the decodes store them
-// into the textures from their shaders when all three allow it, and copy
-// them in otherwise (decision D52). Blocks that did not arrive decode as
-// zeros, or are concealed (`emberwave_decoder_set_concealment`).
+// The planes never go through CPU memory: on Metal and Vulkan adapters with
+// `EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES`, the decodes store them into the
+// textures from their shaders when all three allow it, and copy them in
+// otherwise (decision D52). Blocks that did not arrive decode as zeros, or
+// are concealed (`emberwave_decoder_set_concealment`).
 //
 // Each texture is one for that plane, from `emberwave_texture_create_plane`,
 // `emberwave_texture_from_metal_plane` or

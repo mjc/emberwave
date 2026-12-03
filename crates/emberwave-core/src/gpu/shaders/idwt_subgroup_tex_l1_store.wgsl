@@ -5,6 +5,8 @@
 @group(0) @binding(4) var plane_cb: texture_storage_2d<r8unorm, write>;
 @group(0) @binding(5) var plane_cr: texture_storage_2d<r8unorm, write>;
 
+// Pre-round to k / 255.0 so hardware r8unorm textureStore matches pack_unorm8_4
+// byte-for-byte on half-integer ties across Metal and Vulkan (decision D52).
 fn plane_norm(v: vec4<f32>) -> vec4<f32> {
     return round(clamp(v + vec4<f32>(DC_SHIFT), vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) * (1.0 / 255.0);
 }
@@ -12,36 +14,36 @@ fn plane_norm(v: vec4<f32>) -> vec4<f32> {
 fn store_plane_quad(z: u32, x: u32, y: u32, full_tile: bool, pw: u32, ph: u32, q: vec4<f32>) {
     let r = plane_norm(q);
     if (full_tile || (x + 1u < pw && y + 1u < ph)) {
-        if (z == 0u) {
-            textureStore(plane_y, vec2<u32>(x + 0u, y + 0u), vec4<f32>(r.x, 0.0, 0.0, 1.0));
-            textureStore(plane_y, vec2<u32>(x + 1u, y + 0u), vec4<f32>(r.y, 0.0, 0.0, 1.0));
-            textureStore(plane_y, vec2<u32>(x + 0u, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0));
-            textureStore(plane_y, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0));
-        } else if (z == 1u) {
+        if (z == 1u) {
             textureStore(plane_cb, vec2<u32>(x + 0u, y + 0u), vec4<f32>(r.x, 0.0, 0.0, 1.0));
             textureStore(plane_cb, vec2<u32>(x + 1u, y + 0u), vec4<f32>(r.y, 0.0, 0.0, 1.0));
             textureStore(plane_cb, vec2<u32>(x + 0u, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0));
             textureStore(plane_cb, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0));
-        } else {
+        } else if (z == 2u) {
             textureStore(plane_cr, vec2<u32>(x + 0u, y + 0u), vec4<f32>(r.x, 0.0, 0.0, 1.0));
             textureStore(plane_cr, vec2<u32>(x + 1u, y + 0u), vec4<f32>(r.y, 0.0, 0.0, 1.0));
             textureStore(plane_cr, vec2<u32>(x + 0u, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0));
             textureStore(plane_cr, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0));
+        } else {
+            textureStore(plane_y, vec2<u32>(x + 0u, y + 0u), vec4<f32>(r.x, 0.0, 0.0, 1.0));
+            textureStore(plane_y, vec2<u32>(x + 1u, y + 0u), vec4<f32>(r.y, 0.0, 0.0, 1.0));
+            textureStore(plane_y, vec2<u32>(x + 0u, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0));
+            textureStore(plane_y, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0));
         }
         return;
     }
-    if (z == 0u) {
-        if (x < pw && y < ph) { textureStore(plane_y, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
-        if (x + 1u < pw && y < ph) { textureStore(plane_y, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
-        if (x < pw && y + 1u < ph) { textureStore(plane_y, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
-    } else if (z == 1u) {
+    if (z == 1u) {
         if (x < pw && y < ph) { textureStore(plane_cb, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
         if (x + 1u < pw && y < ph) { textureStore(plane_cb, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
         if (x < pw && y + 1u < ph) { textureStore(plane_cb, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
-    } else {
+    } else if (z == 2u) {
         if (x < pw && y < ph) { textureStore(plane_cr, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
         if (x + 1u < pw && y < ph) { textureStore(plane_cr, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
         if (x < pw && y + 1u < ph) { textureStore(plane_cr, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
+    } else {
+        if (x < pw && y < ph) { textureStore(plane_y, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
+        if (x + 1u < pw && y < ph) { textureStore(plane_y, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
+        if (x < pw && y + 1u < ph) { textureStore(plane_y, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
     }
 }
 

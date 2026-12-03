@@ -3170,8 +3170,44 @@ fn vulkan_r8_plane_storage_direct_store_matches_reference() {
         return;
     }
 
+    // SAFETY: `client.physical` belongs to `client.instance`.
+    let supported_features = unsafe {
+        client
+            .instance
+            .get_physical_device_features(client.physical)
+    };
+    if supported_features.shader_storage_image_extended_formats == vk::TRUE {
+        let ew_instance = client.described();
+        let mut req = ptr::null_mut();
+        // SAFETY: live Vulkan instance and physical device.
+        let status = unsafe {
+            emberwave_vulkan_requirements_create(&ew_instance, client.physical_device(), &mut req)
+        };
+        assert_eq!(status, EmberwaveStatus::Ok, "{}", last_error());
+        // SAFETY: `req` is live and returns a `VkPhysicalDeviceFeatures2`.
+        let features = unsafe {
+            &*(emberwave_vulkan_requirements_features(req) as *const vk::PhysicalDeviceFeatures2)
+        };
+        assert_eq!(
+            features.features.shader_storage_image_extended_formats,
+            vk::TRUE,
+            "requirements must request shaderStorageImageExtendedFormats for r8unorm plane stores"
+        );
+        // SAFETY: `req` came from `emberwave_vulkan_requirements_create`.
+        unsafe { emberwave_vulkan_requirements_destroy(req) };
+    }
+
     let (names, device) = client.device();
     let context = client.context(&device, &names, 0, None);
+    let mut info = EmberwaveContextInfo::default();
+    // SAFETY: `context` is live and `info.struct_size` is initialized by Default.
+    let info_status = unsafe { emberwave_context_info(context, &mut info) };
+    assert_eq!(info_status, EmberwaveStatus::Ok, "{}", last_error());
+    assert_ne!(
+        info.features & EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES,
+        0,
+        "context with R8_UNORM STORAGE_IMAGE support must report EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES"
+    );
     let mut decoder = ptr::null_mut();
     // SAFETY: a live context and a pointer to store the decoder in.
     let status =

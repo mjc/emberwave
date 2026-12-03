@@ -227,13 +227,33 @@ fn write_shared_4x4_ll(lqx: u32, lqy: u32, ll: vec4<f32>) {
     store_shared(xp1, y0 + 2u, vec2<f32>(ll.w, 0.0));
 }
 
-fn cover_interior_full(lqx: u32, lqy: u32, z: u32, tile_x: i32, tile_y: i32, tile_mode: u32, mask: u32) {
-    let qx = (tile_x >> 2) + i32(lqx) - 1;
-    let qy = (tile_y >> 2) + i32(lqy) - 1;
-    let ll = load_ll_quad(z, qx, qy);
-    let hl = band_quad(z, 1u, qx, qy, tile_mode, mask);
-    let lh = band_quad(z, 2u, qx, qy, tile_mode, mask);
-    let hh = band_quad(z, 3u, qx, qy, tile_mode, mask);
+fn cover_interior_full(
+    lqx: u32,
+    lqy: u32,
+    layer: i32,
+    base_qx: i32,
+    base_qy: i32,
+    hl_o: vec2<i32>,
+    lh_o: vec2<i32>,
+    hh_o: vec2<i32>,
+    has_hl: bool,
+    has_lh: bool,
+    has_hh: bool,
+) {
+    let q = vec2<i32>(base_qx + i32(lqx), base_qy + i32(lqy));
+    let ll = textureLoad(ll_in, q, layer, 0);
+    var hl = vec4<f32>(0.0);
+    var lh = vec4<f32>(0.0);
+    var hh = vec4<f32>(0.0);
+    if (has_hl) {
+        hl = textureLoad(coded, hl_o + q, 0, 0);
+    }
+    if (has_lh) {
+        lh = textureLoad(coded, lh_o + q, 0, 0);
+    }
+    if (has_hh) {
+        hh = textureLoad(coded, hh_o + q, 0, 0);
+    }
     write_shared_4x4(lqx, lqy, ll, hl, lh, hh);
 }
 
@@ -709,22 +729,31 @@ fn fill_shared_tile(
     }
 
     if (interior) {
+        let base_qx = (tile_x >> 2) - 1;
+        let base_qy = (tile_y >> 2) - 1;
+        let layer = i32(z);
         if (ll_only) {
-            let base_qx = (tile_x >> 2) - 1;
-            let base_qy = (tile_y >> 2) - 1;
-            let ll0 = load_ll_quad(z, base_qx + i32(local_q.x), base_qy + i32(local_q.y));
+            let ll0 = textureLoad(ll_in, vec2<i32>(base_qx + i32(local_q.x), base_qy + i32(local_q.y)), layer, 0);
             var lla = vec4<f32>(0.0);
             if (has_apron) {
-                lla = load_ll_quad(z, base_qx + i32(apron_x), base_qy + i32(apron_y));
+                lla = textureLoad(ll_in, vec2<i32>(base_qx + i32(apron_x), base_qy + i32(apron_y)), layer, 0);
             }
             write_shared_4x4_ll(local_q.x, local_q.y, ll0);
             if (has_apron) {
                 write_shared_4x4_ll(apron_x, apron_y, lla);
             }
         } else {
-            cover_interior_full(local_q.x, local_q.y, z, tile_x, tile_y, tile_mode, mask);
+            let origins = tex.origin[z];
+            let hl_o = vec2<i32>(i32(origins.y & 0xFFFFu), i32(origins.y >> 16u));
+            let lh_o = vec2<i32>(i32(origins.z & 0xFFFFu), i32(origins.z >> 16u));
+            let hh_o = vec2<i32>(i32(origins.w & 0xFFFFu), i32(origins.w >> 16u));
+            let all_bands = tile_mode == 0u;
+            let has_hl = all_bands || ((mask & 1u) != 0u);
+            let has_lh = all_bands || ((mask & 2u) != 0u);
+            let has_hh = all_bands || ((mask & 4u) != 0u);
+            cover_interior_full(local_q.x, local_q.y, layer, base_qx, base_qy, hl_o, lh_o, hh_o, has_hl, has_lh, has_hh);
             if (has_apron) {
-                cover_interior_full(apron_x, apron_y, z, tile_x, tile_y, tile_mode, mask);
+                cover_interior_full(apron_x, apron_y, layer, base_qx, base_qy, hl_o, lh_o, hh_o, has_hl, has_lh, has_hh);
             }
         }
     } else {

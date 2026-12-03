@@ -699,6 +699,15 @@ impl DecoderUploads {
         matches!(self, Self::Uma { .. })
     }
 
+    pub(crate) fn preview_slot_index(&self) -> usize {
+        match self {
+            Self::Uma {
+                slots, next_slot, ..
+            } => (*next_slot).min(slots.len().saturating_sub(1)),
+            Self::Staging { .. } => 0,
+        }
+    }
+
     pub(crate) fn uses_cached_uma(&self) -> bool {
         matches!(
             self,

@@ -615,10 +615,16 @@ pub struct Decoder {
     readback: Option<wgpu::Buffer>,
 
     pipelines: Arc<Pipelines>,
+    /// Fallback buffer-pyramid `r8unorm` plane-store stage, built only when
+    /// `texture_idwt` is off.
+    idwt_planes: Option<Arc<Stage>>,
     texture_idwt_pipelines: TextureIdwtPipelines,
     native_f16: bool,
     /// Subgroup texture inverse. Off when a transmitted band is odd, or subgroups are.
     texture_idwt: bool,
+    /// Whether this decoder can store 8-bit planes straight into `r8unorm`
+    /// storage textures via its active inverse path.
+    stores_planes: bool,
     /// Fast 16-bit dequantisation. `None` when this decoder has no fast path.
     quad_dequant: Option<QuadStages>,
 
@@ -786,14 +792,21 @@ impl Decoder {
             .then(|| dequant_quads_tex_stages(&device))
             .transpose()?;
         let texture_idwt_pipelines = context.texture_idwt_pipelines();
-        if texture_idwt {
-            if context.stores_planes() {
+        let (idwt_planes, stores_planes) = if texture_idwt {
+            let stores = if context.stores_planes() {
                 let _ = texture_idwt_pipelines.get_r8_texture(&device, native_f16)?;
+                true
             } else {
                 let _ = texture_idwt_pipelines.get_packed_texture(&device, native_f16)?;
-            }
+                false
+            };
             let _ = texture_idwt_pipelines.get_texture_coarse(&device)?;
-        }
+            (None, stores)
+        } else {
+            let stage = context.idwt_planes_pipeline();
+            let stores = stage.is_some();
+            (stage, stores)
+        };
         let tile_capacity_bytes = tile_plan
             .as_ref()
             .map_or(0, |plan| plan.words.len() as u64 * 4);
@@ -1059,9 +1072,11 @@ impl Decoder {
                 packed,
                 readback: None,
                 pipelines: Arc::clone(&pipelines),
+                idwt_planes,
                 texture_idwt_pipelines,
                 native_f16,
                 texture_idwt,
+                stores_planes,
                 quad_dequant,
                 dequant_params,
                 dequant_grid,
@@ -1410,7 +1425,7 @@ impl Decoder {
     /// 0.12 ms less on an Apple M3 Max, frame after frame (decision D52).
     /// See [`GpuContext::stores_planes`].
     pub fn stores_planes(&self) -> bool {
-        self.pipelines.idwt_planes.is_some()
+        self.stores_planes
     }
 
     /// A texture of `size` and `format` that the decoder can write with
@@ -1645,7 +1660,9 @@ impl Decoder {
     /// new frame or taking a turn at the queue (decision D60).
     fn preview_tile_binding_key(&self) -> TileBindingKey {
         if self.uploads.is_shared() {
-            let slot_index = self.direct_slot.unwrap_or(0);
+            let slot_index = self
+                .direct_slot
+                .unwrap_or_else(|| self.uploads.preview_slot_index());
             TileBindingKey::UmaSlot {
                 slot_index,
                 generation: self.uploads.slot(slot_index).storage_generation,
@@ -2246,7 +2263,7 @@ impl Decoder {
             };
         }
 
-        let Some(stage) = &self.pipelines.idwt_planes else {
+        let Some(stage) = self.idwt_planes.as_deref() else {
             return Ok(PlaneFill::Copy);
         };
         let [y, cb, cr] = targets;
