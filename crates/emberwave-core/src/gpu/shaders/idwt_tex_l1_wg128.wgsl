@@ -201,6 +201,17 @@ fn write_4x4_ll(lqx: u32, lqy: u32, ll: vec4<f32>) {
     store_smem(c2 + 1u, vec2<f32>(ll.w, 0.0));
 }
 
+fn write_4x4_lh(lqx: u32, lqy: u32, ll: vec4<f32>, lh: vec4<f32>) {
+    let x0 = lqx * 4u;
+    let yp0 = lqy * 2u;
+    let c0 = (x0 + 0u) * 20u + yp0;
+    let c2 = (x0 + 2u) * 20u + yp0;
+    store_smem(c0 + 0u, vec2<f32>(ll.x, lh.x));
+    store_smem(c0 + 1u, vec2<f32>(ll.z, lh.z));
+    store_smem(c2 + 0u, vec2<f32>(ll.y, lh.y));
+    store_smem(c2 + 1u, vec2<f32>(ll.w, lh.w));
+}
+
 fn cover_edge(lqx: u32, lqy: u32, z: u32, tile_x: i32, tile_y: i32, bw: i32, bh: i32, tile_mode: u32, mask: u32, ll_only: bool) {
     let qx = (tile_x >> 2) + i32(lqx) - 1;
     let qy = (tile_y >> 2) + i32(lqy) - 1;
@@ -262,20 +273,41 @@ fn cover_edge(lqx: u32, lqy: u32, z: u32, tile_x: i32, tile_y: i32, bw: i32, bh:
     }
 }
 
-struct Strip4x2 {
+struct Strip6x2 {
     r0: u32,
     r1: u32,
     r2: u32,
     r3: u32,
+    r4: u32,
+    r5: u32,
 }
 
-fn lift4x2_full(base0: u32, base1: u32) -> Strip4x2 {
+fn pack_strip6(
+    v4: vec2<f32>,
+    v5: vec2<f32>,
+    v6: vec2<f32>,
+    v7: vec2<f32>,
+    v8: vec2<f32>,
+    v9: vec2<f32>,
+) -> Strip6x2 {
+    return Strip6x2(
+        pack2x16float(v4),
+        pack2x16float(v5),
+        pack2x16float(v6),
+        pack2x16float(v7),
+        pack2x16float(v8),
+        pack2x16float(v9),
+    );
+}
+
+fn lift6x2_full(base0: u32, base1: u32) -> Strip6x2 {
     let p0 = load_smem(base0 + 0u);
     let p1 = load_smem(base0 + 1u);
     let p2 = load_smem(base0 + 2u);
     let p3 = load_smem(base0 + 3u);
     let p4 = load_smem(base0 + 4u);
     let p5 = load_smem(base0 + 5u);
+    let p6 = load_smem(base0 + 6u);
 
     let q0 = load_smem(base1 + 0u);
     let q1 = load_smem(base1 + 1u);
@@ -283,6 +315,7 @@ fn lift4x2_full(base0: u32, base1: u32) -> Strip4x2 {
     let q3 = load_smem(base1 + 3u);
     let q4 = load_smem(base1 + 4u);
     let q5 = load_smem(base1 + 5u);
+    let q6 = load_smem(base1 + 6u);
 
     let v1 = vec2<f32>(p0.y, q0.y) * INV_K;
     var v2 = vec2<f32>(p1.x, q1.x) * K;
@@ -294,32 +327,114 @@ fn lift4x2_full(base0: u32, base1: u32) -> Strip4x2 {
     var v8 = vec2<f32>(p4.x, q4.x) * K;
     var v9 = vec2<f32>(p4.y, q4.y) * INV_K;
     var v10 = vec2<f32>(p5.x, q5.x) * K;
-    let v11 = vec2<f32>(p5.y, q5.y) * INV_K;
+    var v11 = vec2<f32>(p5.y, q5.y) * INV_K;
+    var v12 = vec2<f32>(p6.x, q6.x) * K;
+    let v13 = vec2<f32>(p6.y, q6.y) * INV_K;
 
     v2 = v2 - DELTA * (v1 + v3);
     v4 = v4 - DELTA * (v3 + v5);
     v6 = v6 - DELTA * (v5 + v7);
     v8 = v8 - DELTA * (v7 + v9);
     v10 = v10 - DELTA * (v9 + v11);
+    v12 = v12 - DELTA * (v11 + v13);
 
     v3 = v3 - GAMMA * (v2 + v4);
     v5 = v5 - GAMMA * (v4 + v6);
     v7 = v7 - GAMMA * (v6 + v8);
     v9 = v9 - GAMMA * (v8 + v10);
+    v11 = v11 - GAMMA * (v10 + v12);
 
     v4 = v4 - BETA * (v3 + v5);
     v6 = v6 - BETA * (v5 + v7);
     v8 = v8 - BETA * (v7 + v9);
+    v10 = v10 - BETA * (v9 + v11);
 
     v5 = v5 - ALPHA * (v4 + v6);
     v7 = v7 - ALPHA * (v6 + v8);
+    v9 = v9 - ALPHA * (v8 + v10);
 
-    return Strip4x2(
-        pack2x16float(v4),
-        pack2x16float(v5),
-        pack2x16float(v6),
-        pack2x16float(v7),
+    return pack_strip6(v4, v5, v6, v7, v8, v9);
+}
+
+fn lift6x1_full(base0: u32) -> Strip6x2 {
+    let p0 = load_smem(base0 + 0u);
+    let p1 = load_smem(base0 + 1u);
+    let p2 = load_smem(base0 + 2u);
+    let p3 = load_smem(base0 + 3u);
+    let p4 = load_smem(base0 + 4u);
+    let p5 = load_smem(base0 + 5u);
+    let p6 = load_smem(base0 + 6u);
+
+    let v1 = p0.y * INV_K;
+    var v2 = p1.x * K;
+    var v3 = p1.y * INV_K;
+    var v4 = p2.x * K;
+    var v5 = p2.y * INV_K;
+    var v6 = p3.x * K;
+    var v7 = p3.y * INV_K;
+    var v8 = p4.x * K;
+    var v9 = p4.y * INV_K;
+    var v10 = p5.x * K;
+    var v11 = p5.y * INV_K;
+    var v12 = p6.x * K;
+    let v13 = p6.y * INV_K;
+
+    v2 = v2 - DELTA * (v1 + v3);
+    v4 = v4 - DELTA * (v3 + v5);
+    v6 = v6 - DELTA * (v5 + v7);
+    v8 = v8 - DELTA * (v7 + v9);
+    v10 = v10 - DELTA * (v9 + v11);
+    v12 = v12 - DELTA * (v11 + v13);
+
+    v3 = v3 - GAMMA * (v2 + v4);
+    v5 = v5 - GAMMA * (v4 + v6);
+    v7 = v7 - GAMMA * (v6 + v8);
+    v9 = v9 - GAMMA * (v8 + v10);
+    v11 = v11 - GAMMA * (v10 + v12);
+
+    v4 = v4 - BETA * (v3 + v5);
+    v6 = v6 - BETA * (v5 + v7);
+    v8 = v8 - BETA * (v7 + v9);
+    v10 = v10 - BETA * (v9 + v11);
+
+    v5 = v5 - ALPHA * (v4 + v6);
+    v7 = v7 - ALPHA * (v6 + v8);
+    v9 = v9 - ALPHA * (v8 + v10);
+
+    return pack_strip6(
+        vec2<f32>(v4, 0.0),
+        vec2<f32>(v5, 0.0),
+        vec2<f32>(v6, 0.0),
+        vec2<f32>(v7, 0.0),
+        vec2<f32>(v8, 0.0),
+        vec2<f32>(v9, 0.0),
     );
+}
+
+fn lift6x2_ll_vert(base0: u32, base1: u32) -> Strip6x2 {
+    let e0 = vec2<f32>(load_smem(base0 + 1u).x, load_smem(base1 + 1u).x) * K;
+    var e1 = vec2<f32>(load_smem(base0 + 2u).x, load_smem(base1 + 2u).x) * K;
+    var e2 = vec2<f32>(load_smem(base0 + 3u).x, load_smem(base1 + 3u).x) * K;
+    var e3 = vec2<f32>(load_smem(base0 + 4u).x, load_smem(base1 + 4u).x) * K;
+    var e4 = vec2<f32>(load_smem(base0 + 5u).x, load_smem(base1 + 5u).x) * K;
+    let e5 = vec2<f32>(load_smem(base0 + 6u).x, load_smem(base1 + 6u).x) * K;
+
+    let o0 = -GAMMA * (e0 + e1);
+    var o1 = -GAMMA * (e1 + e2);
+    var o2 = -GAMMA * (e2 + e3);
+    var o3 = -GAMMA * (e3 + e4);
+    let o4 = -GAMMA * (e4 + e5);
+
+    e1 = e1 - BETA * (o0 + o1);
+    e2 = e2 - BETA * (o1 + o2);
+    e3 = e3 - BETA * (o2 + o3);
+    e4 = e4 - BETA * (o3 + o4);
+
+    o1 = o1 - ALPHA * (e1 + e2);
+    o2 = o2 - ALPHA * (e2 + e3);
+    o3 = o3 - ALPHA * (e3 + e4);
+
+    return pack_strip6(e1, o1, e2, o2, e3, o3);
 }
 
 fn lift4x2_full_f32(base0: u32, base1: u32) -> mat2x4<f32> {
@@ -407,10 +522,11 @@ fn fill_and_vertical(
     tid: u32,
     tile_mode: u32,
     mask: u32,
+    interior: bool,
     ll_only: bool,
+    lh_only: bool,
+    hl_only: bool,
 ) {
-    let interior = (tile_x >= 4) && (tile_x + 36 <= iw) && (tile_y >= 4) && (tile_y + 36 <= ih);
-
     if (tid < 100u) {
         let lqy = tid / 10u;
         let lqx = tid - lqy * 10u;
@@ -421,6 +537,11 @@ fn fill_and_vertical(
             let ll = load_ll_quad(z, q.x, q.y);
             if (ll_only) {
                 write_4x4_ll(lqx, lqy, ll);
+            } else if (lh_only) {
+                let lh_p = tex.origin[z].z;
+                let lh_o = vec2<i32>(i32(lh_p & 0xFFFFu), i32(lh_p >> 16u));
+                let lh = textureLoad(coded, lh_o + q, 0, 0);
+                write_4x4_lh(lqx, lqy, ll, lh);
             } else {
                 let origins = tex.origin[z];
                 let hl_o = vec2<i32>(i32(origins.y & 0xFFFFu), i32(origins.y >> 16u));
@@ -501,28 +622,35 @@ fn fill_and_vertical(
             store_smem((y0 + 7u) * 20u + cp, vec2<f32>(u3.y, 0.0));
         }
     } else {
-        let cp0 = tid >> 3u;
-        let seg = tid & 7u;
-        let yp = seg * 2u;
-        let s0 = lift4x2_full((cp0 * 2u) * 20u + yp, (cp0 * 2u + 1u) * 20u + yp);
-        var s1: Strip4x2;
-        let has_extra = tid < 32u;
-        if (has_extra) {
-            let cp1 = 16u + cp0;
-            s1 = lift4x2_full((cp1 * 2u) * 20u + yp, (cp1 * 2u + 1u) * 20u + yp);
+        var s0: Strip6x2;
+        let active_v = tid < 120u;
+        let cp0 = tid / 6u;
+        let seg = tid - cp0 * 6u;
+        if (active_v) {
+            let yp = min(seg * 3u, 13u);
+            let base0 = (cp0 * 2u) * 20u + yp;
+            if (lh_only) {
+                s0 = lift6x1_full(base0);
+            } else if (hl_only) {
+                s0 = lift6x2_ll_vert(base0, base0 + 20u);
+            } else {
+                s0 = lift6x2_full(base0, base0 + 20u);
+            }
         }
         workgroupBarrier();
-        let y0 = seg * 4u;
-        smem[(y0 + 0u) * 20u + cp0] = s0.r0;
-        smem[(y0 + 1u) * 20u + cp0] = s0.r1;
-        smem[(y0 + 2u) * 20u + cp0] = s0.r2;
-        smem[(y0 + 3u) * 20u + cp0] = s0.r3;
-        if (has_extra) {
-            let cp1 = 16u + cp0;
-            smem[(y0 + 0u) * 20u + cp1] = s1.r0;
-            smem[(y0 + 1u) * 20u + cp1] = s1.r1;
-            smem[(y0 + 2u) * 20u + cp1] = s1.r2;
-            smem[(y0 + 3u) * 20u + cp1] = s1.r3;
+        if (active_v) {
+            if (seg < 5u) {
+                let y0 = seg * 6u;
+                smem[(y0 + 0u) * 20u + cp0] = s0.r0;
+                smem[(y0 + 1u) * 20u + cp0] = s0.r1;
+                smem[(y0 + 2u) * 20u + cp0] = s0.r2;
+                smem[(y0 + 3u) * 20u + cp0] = s0.r3;
+                smem[(y0 + 4u) * 20u + cp0] = s0.r4;
+                smem[(y0 + 5u) * 20u + cp0] = s0.r5;
+            } else {
+                smem[30u * 20u + cp0] = s0.r4;
+                smem[31u * 20u + cp0] = s0.r5;
+            }
         }
     }
     workgroupBarrier();
@@ -703,12 +831,16 @@ fn main_packed(
     }
 
     let ll_only = (tile_mode == 1u) || (tile_mode == 2u && mask == 0u);
-    fill_and_vertical(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
+    let interior = (tile_x >= 4) && (tile_x + 36 <= iw) && (tile_y >= 4) && (tile_y + 36 <= ih);
+    let lh_only = interior && (tile_mode == 2u) && (mask == 2u);
+    let hl_only = interior && (tile_mode == 2u) && (mask == 1u);
+    let horiz_ll_only = ll_only || lh_only;
+    fill_and_vertical(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, interior, ll_only, lh_only, hl_only);
     if (comp.is_plane == 1u) {
-        finish_packed(comp, u32(tile_x), u32(tile_y), tid, ll_only);
+        finish_packed(comp, u32(tile_x), u32(tile_y), tid, horiz_ll_only);
         return;
     }
-    finish_ll_out(z, u32(tile_x), u32(tile_y), tid, ll_only);
+    finish_ll_out(z, u32(tile_x), u32(tile_y), tid, horiz_ll_only);
 }
 
 @compute @workgroup_size(128)
@@ -731,8 +863,12 @@ fn main_ll_out(
     }
 
     let ll_only = (tile_mode == 1u) || (tile_mode == 2u && mask == 0u);
-    fill_and_vertical(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
-    finish_ll_out(z, u32(tile_x), u32(tile_y), tid, ll_only);
+    let interior = (tile_x >= 4) && (tile_x + 36 <= iw) && (tile_y >= 4) && (tile_y + 36 <= ih);
+    let lh_only = interior && (tile_mode == 2u) && (mask == 2u);
+    let hl_only = interior && (tile_mode == 2u) && (mask == 1u);
+    let horiz_ll_only = ll_only || lh_only;
+    fill_and_vertical(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, interior, ll_only, lh_only, hl_only);
+    finish_ll_out(z, u32(tile_x), u32(tile_y), tid, horiz_ll_only);
 }
 
 @compute @workgroup_size(128)
@@ -756,8 +892,12 @@ fn main_plane(
     }
 
     let ll_only = (tile_mode == 1u) || (tile_mode == 2u && mask == 0u);
-    fill_and_vertical(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
-    finish_packed(comp, u32(tile_x), u32(tile_y), tid, ll_only);
+    let interior = (tile_x >= 4) && (tile_x + 36 <= iw) && (tile_y >= 4) && (tile_y + 36 <= ih);
+    let lh_only = interior && (tile_mode == 2u) && (mask == 2u);
+    let hl_only = interior && (tile_mode == 2u) && (mask == 1u);
+    let horiz_ll_only = ll_only || lh_only;
+    fill_and_vertical(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, interior, ll_only, lh_only, hl_only);
+    finish_packed(comp, u32(tile_x), u32(tile_y), tid, horiz_ll_only);
 }
 
 @compute @workgroup_size(128)
@@ -780,6 +920,10 @@ fn main_plane_y(
     }
 
     let ll_only = (tile_mode == 1u) || (tile_mode == 2u && mask == 0u);
-    fill_and_vertical(0u, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
-    finish_packed(comp, u32(tile_x), u32(tile_y), tid, ll_only);
+    let interior = (tile_x >= 4) && (tile_x + 36 <= iw) && (tile_y >= 4) && (tile_y + 36 <= ih);
+    let lh_only = interior && (tile_mode == 2u) && (mask == 2u);
+    let hl_only = interior && (tile_mode == 2u) && (mask == 1u);
+    let horiz_ll_only = ll_only || lh_only;
+    fill_and_vertical(0u, tile_x, tile_y, iw, ih, tid, tile_mode, mask, interior, ll_only, lh_only, hl_only);
+    finish_packed(comp, u32(tile_x), u32(tile_y), tid, horiz_ll_only);
 }

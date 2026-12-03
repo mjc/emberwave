@@ -594,7 +594,13 @@ impl TexLevelParams {
         let mut params = Self::zeroed();
         params.ll_from_image = u32::from(level + 1 != DECOMPOSITION_LEVELS);
         let (tiles_x, tiles_y) = super::cull::tile_grid(layout, level);
-        params.ll_end = tiles_x * tiles_y;
+        let mut active_comps = 0u32;
+        for component in Component::ALL {
+            if level >= layout.finest_level(component) {
+                active_comps += 1;
+            }
+        }
+        params.ll_end = active_comps * tiles_x * tiles_y;
         for component in Component::ALL {
             if level < layout.finest_level(component) {
                 continue;
@@ -1156,9 +1162,10 @@ impl YuvParams {
         params
     }
 
-    /// Workgroup grid: each 16x8 workgroup converts a 64x8 tile (4 pixels per invocation).
+    /// Workgroup grid: each 16x8 workgroup converts up to 64x16 pixels (4x2 per invocation,
+    /// pairing rows `2*gy - 1` and `2*gy` so 4:2:0 shares chroma row fetches).
     pub(crate) fn grid(&self) -> (u32, u32) {
-        (self.width.div_ceil(64), self.height.div_ceil(8))
+        (self.width.div_ceil(64), (self.height / 2 + 1).div_ceil(8))
     }
 }
 
@@ -1572,18 +1579,18 @@ mod tests {
         assert_eq!(p.coefficients, ColorMatrix::Bt2020.coefficients());
         assert_eq!(p.scale[0], 1.0 / 255.0);
 
-        // 200x120 in 64x8 workgroup tiles (16x8 invocations x 4 pixels each).
-        assert_eq!(p.grid(), (4, 15));
+        // 200x120 in 64x16 workgroup tiles (16x8 invocations x 4x2 pixels each, height/2 + 1 = 61 row pairs).
+        assert_eq!(p.grid(), (4, 8));
         assert_eq!(p.grid_width, 4);
 
-        // 8192x4320 fits directly in a 2D 64x8 tile grid.
+        // 8192x4320 fits directly in a 2D 64x16 tile grid (height/2 + 1 = 2161 row pairs).
         let big = FrameLayout::new(8192, 4320, ChromaSubsampling::Yuv420).unwrap();
         let big_buffers = BufferLayout::new(&big).unwrap();
         let p = YuvParams::new(&big, &big_buffers, &ColorParams::default());
-        assert_eq!(p.grid(), (128, 540));
+        assert_eq!(p.grid(), (128, 271));
         assert_eq!(p.grid_width, 128);
         assert!(u64::from(p.grid().0) * 64 >= 8192);
-        assert!(u64::from(p.grid().1) * 8 >= 4320);
+        assert!(u64::from(p.grid().1) * 16 >= 4320);
 
         let planar = FrameLayout::new(131, 67, ChromaSubsampling::Yuv444).unwrap();
         let planar_buffers = BufferLayout::new(&planar).unwrap();

@@ -9,9 +9,10 @@
 // is `yuv_to_rgb8` in color.rs; both evaluate the same expressions in the same
 // order.
 //
-// Each invocation converts up to 4 horizontally contiguous pixels (one packed
-// luma word) on a 2D (16x8) workgroup grid, avoiding per-pixel integer
-// division and sharing packed chroma words across the 4 pixels.
+// Each invocation converts up to 4x2 pixels (two vertically adjacent 4-pixel
+// luma words on rows 2*gy - 1 and 2*gy) on a 2D (16x8) workgroup grid. In
+// 4:2:0 those two rows share the exact same pair of chroma rows (gy - 1, gy),
+// halving chroma memory reads and workgroups.
 
 struct YuvParams {
     width: u32,
@@ -56,7 +57,22 @@ fn byte_from(w0: u32, w1: u32, w0_idx: u32, cx: u32) -> u32 {
 
 // Loads the 4 clamped chroma samples at [base_cx - 1, base_cx, base_cx + 1, base_cx + 2]
 // from one chroma row using at most two u32 buffer loads.
-fn load_chroma4(row_base: u32, base_cx: i32, max_x: i32) -> vec4<u32> {
+fn load_chroma4(row_base: u32, gx: u32, max_x: i32) -> vec4<u32> {
+    let base_cx = i32(gx * 2u);
+    if (gx > 0u && base_cx + 2 <= max_x) {
+        let odd = (gx & 1u) != 0u;
+        let w0_idx = (gx >> 1u) - select(1u, 0u, odd);
+        let w0 = planes[row_base + w0_idx];
+        let w1 = planes[row_base + w0_idx + 1u];
+        let sh = select(24u, 8u, odd);
+        let p = (w0 >> sh) | (w1 << (32u - sh));
+        return vec4<u32>(
+            p & 0xffu,
+            (p >> 8u) & 0xffu,
+            (p >> 16u) & 0xffu,
+            p >> 24u,
+        );
+    }
     let cx0 = u32(clamp(base_cx - 1, 0, max_x));
     let cx1 = u32(clamp(base_cx + 0, 0, max_x));
     let cx2 = u32(clamp(base_cx + 1, 0, max_x));
@@ -73,105 +89,123 @@ fn load_chroma4(row_base: u32, base_cx: i32, max_x: i32) -> vec4<u32> {
     );
 }
 
-// Computes the 4 bilinear chroma samples for pixels [4*gx .. 4*gx + 3] on row y.
-fn chroma4_420(offset: u32, stride: u32, base_cx: i32, y0: u32, y1: u32, fy: u32) -> vec4<f32> {
-    let max_x = i32(params.chroma_width) - 1;
-    let r0 = load_chroma4(offset + y0 * stride, base_cx, max_x);
-    let r1 = load_chroma4(offset + y1 * stride, base_cx, max_x);
-    let wy0 = 4u - fy;
-    let wy1 = fy;
-    let v0 = wy0 * r0.x + wy1 * r1.x;
-    let v1 = wy0 * r0.y + wy1 * r1.y;
-    let v2 = wy0 * r0.z + wy1 * r1.z;
-    let v3 = wy0 * r0.w + wy1 * r1.w;
+// Applies the horizontal 4:2:0 chroma filter to four vertically interpolated samples.
+fn chroma4_horiz(v: vec4<u32>) -> vec4<f32> {
     if (params.siting_left == 0u) {
         return vec4<f32>(
-            f32(1u * v0 + 3u * v1) * 0.0625,
-            f32(3u * v1 + 1u * v2) * 0.0625,
-            f32(1u * v1 + 3u * v2) * 0.0625,
-            f32(3u * v2 + 1u * v3) * 0.0625,
+            f32(1u * v.x + 3u * v.y) * 0.0625,
+            f32(3u * v.y + 1u * v.z) * 0.0625,
+            f32(1u * v.y + 3u * v.z) * 0.0625,
+            f32(3u * v.z + 1u * v.w) * 0.0625,
         );
     }
     return vec4<f32>(
-        f32(4u * v1) * 0.0625,
-        f32(2u * v1 + 2u * v2) * 0.0625,
-        f32(4u * v2) * 0.0625,
-        f32(2u * v2 + 2u * v3) * 0.0625,
+        f32(4u * v.y) * 0.0625,
+        f32(2u * v.y + 2u * v.z) * 0.0625,
+        f32(4u * v.z) * 0.0625,
+        f32(2u * v.z + 2u * v.w) * 0.0625,
     );
 }
 
-fn convert_pixel(y8: u32, cb8: f32, cr8: f32) -> u32 {
+fn pack_rgba_pix(r: u32, g: u32, b: u32, bgra: bool) -> u32 {
+    let lo = select(r, b, bgra);
+    let hi = select(b, r, bgra);
+    return lo | (g << 8u) | (hi << 16u) | (0xffu << 24u);
+}
+
+fn store_row4(y: u32, gx: u32, x0: u32, cb4: vec4<f32>, cr4: vec4<f32>) {
+    let y_word = planes[params.y_offset + y * params.y_stride + gx];
     let inv_255 = params.scale.x;
-    var luma = f32(y8) * inv_255;
-    var cb = cb8 * inv_255 - params.levels.w;
-    var cr = cr8 * inv_255 - params.levels.w;
+    var luma = vec4<f32>(
+        f32(y_word & 0xffu),
+        f32((y_word >> 8u) & 0xffu),
+        f32((y_word >> 16u) & 0xffu),
+        f32(y_word >> 24u),
+    ) * inv_255;
+    var cb = cb4 * inv_255 - vec4<f32>(params.levels.w);
+    var cr = cr4 * inv_255 - vec4<f32>(params.levels.w);
     if (params.limited != 0u) {
-        luma = (luma - params.levels.x) * params.levels.y;
-        cb = cb * params.levels.z;
-        cr = cr * params.levels.z;
-        luma = clamp(luma, 0.0, 1.0);
-        cb = clamp(cb, -0.5, 0.5);
-        cr = clamp(cr, -0.5, 0.5);
+        luma = clamp((luma - vec4<f32>(params.levels.x)) * params.levels.y, vec4<f32>(0.0), vec4<f32>(1.0));
+        cb = clamp(cb * params.levels.z, vec4<f32>(-0.5), vec4<f32>(0.5));
+        cr = clamp(cr * params.levels.z, vec4<f32>(-0.5), vec4<f32>(0.5));
     }
 
-    let r = luma + params.coefficients.x * cr;
-    let g = luma - params.coefficients.y * cb - params.coefficients.z * cr;
-    let b = luma + params.coefficients.w * cb;
+    let r = vec4<u32>(round(clamp(luma + params.coefficients.x * cr, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+    let g = vec4<u32>(round(clamp(luma - params.coefficients.y * cb - params.coefficients.z * cr, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+    let b = vec4<u32>(round(clamp(luma + params.coefficients.w * cb, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
 
-    // Round to nearest, ties to even, like a UNORM store.
-    let rgb = vec3<u32>(round(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0));
-    let low_first = select(rgb, rgb.zyx, params.bgra != 0u);
-    return low_first.x | (low_first.y << 8u) | (low_first.z << 16u) | (0xffu << 24u);
+    let bgra = params.bgra != 0u;
+    let out_base = y * params.width + x0;
+    if (x0 + 3u < params.width) {
+        rgba[out_base] = pack_rgba_pix(r.x, g.x, b.x, bgra);
+        rgba[out_base + 1u] = pack_rgba_pix(r.y, g.y, b.y, bgra);
+        rgba[out_base + 2u] = pack_rgba_pix(r.z, g.z, b.z, bgra);
+        rgba[out_base + 3u] = pack_rgba_pix(r.w, g.w, b.w, bgra);
+        return;
+    }
+    rgba[out_base] = pack_rgba_pix(r.x, g.x, b.x, bgra);
+    if (x0 + 1u < params.width) {
+        rgba[out_base + 1u] = pack_rgba_pix(r.y, g.y, b.y, bgra);
+    }
+    if (x0 + 2u < params.width) {
+        rgba[out_base + 2u] = pack_rgba_pix(r.z, g.z, b.z, bgra);
+    }
+}
+
+fn unpack4_f32(w: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(w & 0xffu),
+        f32((w >> 8u) & 0xffu),
+        f32((w >> 16u) & 0xffu),
+        f32(w >> 24u),
+    );
 }
 
 @compute @workgroup_size(16, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let gx = gid.x;
-    let y = gid.y;
+    let gy = gid.y;
     let x0 = gx * 4u;
-    if (y >= params.height || x0 >= params.width) {
+    let y_a = i32(gy * 2u) - 1;
+    let y_b = i32(gy * 2u);
+    let h = i32(params.height);
+    if (x0 >= params.width || y_a >= h) {
         return;
     }
 
-    let y_word = planes[params.y_offset + y * params.y_stride + gx];
-    var cb4: vec4<f32>;
-    var cr4: vec4<f32>;
     if (params.chroma_420 != 0u) {
-        let half_y = i32(y >> 1u);
-        let ty_x = select(half_y, half_y - 1, (y & 1u) == 0u);
-        let fy = select(1u, 3u, (y & 1u) == 0u);
+        let max_x = i32(params.chroma_width) - 1;
         let max_y = i32(params.chroma_height) - 1;
+        let ty_x = i32(gy) - 1;
         let y0 = u32(clamp(ty_x, 0, max_y));
         let y1 = u32(clamp(ty_x + 1, 0, max_y));
-        let base_cx = i32(gx * 2u);
-        cb4 = chroma4_420(params.cb_offset, params.cb_stride, base_cx, y0, y1, fy);
-        cr4 = chroma4_420(params.cr_offset, params.cr_stride, base_cx, y0, y1, fy);
-    } else {
-        let cb_w = planes[params.cb_offset + y * params.cb_stride + gx];
-        let cr_w = planes[params.cr_offset + y * params.cr_stride + gx];
-        cb4 = vec4<f32>(
-            f32(cb_w & 0xffu),
-            f32((cb_w >> 8u) & 0xffu),
-            f32((cb_w >> 16u) & 0xffu),
-            f32(cb_w >> 24u),
-        );
-        cr4 = vec4<f32>(
-            f32(cr_w & 0xffu),
-            f32((cr_w >> 8u) & 0xffu),
-            f32((cr_w >> 16u) & 0xffu),
-            f32(cr_w >> 24u),
-        );
+        let cb_r0 = load_chroma4(params.cb_offset + y0 * params.cb_stride, gx, max_x);
+        let cr_r0 = load_chroma4(params.cr_offset + y0 * params.cr_stride, gx, max_x);
+        var cb_r1 = cb_r0;
+        var cr_r1 = cr_r0;
+        if (y1 != y0) {
+            cb_r1 = load_chroma4(params.cb_offset + y1 * params.cb_stride, gx, max_x);
+            cr_r1 = load_chroma4(params.cr_offset + y1 * params.cr_stride, gx, max_x);
+        }
+        if (y_a >= 0) {
+            store_row4(u32(y_a), gx, x0, chroma4_horiz(3u * cb_r0 + cb_r1), chroma4_horiz(3u * cr_r0 + cr_r1));
+        }
+        if (y_b < h) {
+            store_row4(u32(y_b), gx, x0, chroma4_horiz(cb_r0 + 3u * cb_r1), chroma4_horiz(cr_r0 + 3u * cr_r1));
+        }
+        return;
     }
 
-    let out_base = y * params.width + x0;
-    rgba[out_base] = convert_pixel(y_word & 0xffu, cb4.x, cr4.x);
-    if (x0 + 1u < params.width) {
-        rgba[out_base + 1u] = convert_pixel((y_word >> 8u) & 0xffu, cb4.y, cr4.y);
+    if (y_a >= 0) {
+        let ya = u32(y_a);
+        let cb_w = planes[params.cb_offset + ya * params.cb_stride + gx];
+        let cr_w = planes[params.cr_offset + ya * params.cr_stride + gx];
+        store_row4(ya, gx, x0, unpack4_f32(cb_w), unpack4_f32(cr_w));
     }
-    if (x0 + 2u < params.width) {
-        rgba[out_base + 2u] = convert_pixel((y_word >> 16u) & 0xffu, cb4.z, cr4.z);
-    }
-    if (x0 + 3u < params.width) {
-        rgba[out_base + 3u] = convert_pixel(y_word >> 24u, cb4.w, cr4.w);
+    if (y_b < h) {
+        let yb = u32(y_b);
+        let cb_w = planes[params.cb_offset + yb * params.cb_stride + gx];
+        let cr_w = planes[params.cr_offset + yb * params.cr_stride + gx];
+        store_row4(yb, gx, x0, unpack4_f32(cb_w), unpack4_f32(cr_w));
     }
 }

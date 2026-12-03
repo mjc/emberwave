@@ -36,6 +36,7 @@ struct TexLevelParams {
 @group(0) @binding(2) var<uniform> params: LevelParams;
 @group(0) @binding(9) var<storage, read> tile_ids: array<u32>;
 @group(0) @binding(11) var ll_in: texture_2d_array<f32>;
+@group(0) @binding(12) var ll_out: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(13) var<uniform> tex: TexLevelParams;
 
 const ALPHA: f32 = -1.586134342059924;
@@ -65,12 +66,12 @@ fn store_out(idx: u32, v: vec2<f32>) {
     smem_out[idx] = pack2x16float(v);
 }
 
-fn lift_ll_tile_row8(tile_x: i32, tile_y: i32, tid: u32) -> mat2x4<f32> {
+fn lift_ll_vertical(z: u32, tile_x: i32, tile_y: i32, tid: u32) {
     if (tid < 100u) {
         let lqy = tid / 10u;
         let lqx = tid - lqy * 10u;
         let q = vec2<i32>((tile_x >> 2) + i32(lqx) - 1, (tile_y >> 2) + i32(lqy) - 1);
-        let ll = textureLoad(ll_in, q, 0, 0);
+        let ll = textureLoad(ll_in, q, i32(z), 0);
         let c0 = (lqx * 2u) * 10u + lqy;
         store_in(c0, vec2<f32>(ll.x, ll.z));
         store_in(c0 + 10u, vec2<f32>(ll.y, ll.w));
@@ -115,7 +116,9 @@ fn lift_ll_tile_row8(tile_x: i32, tile_y: i32, tid: u32) -> mat2x4<f32> {
         store_out((y0 + 3u) * 10u + cp, o2);
     }
     workgroupBarrier();
+}
 
+fn lift_ll_horiz_row8(tid: u32) -> mat2x4<f32> {
     // Pass 2: horizontal LL lift (32 rows x 4 segments of 8 pixels = 128 threads).
     let row = tid >> 2u;
     let seg = tid & 3u;
@@ -157,6 +160,47 @@ fn lift_ll_tile_row8(tile_x: i32, tile_y: i32, tid: u32) -> mat2x4<f32> {
     );
 }
 
+fn lift_ll_tile_row8(tile_x: i32, tile_y: i32, tid: u32) -> mat2x4<f32> {
+    lift_ll_vertical(0u, tile_x, tile_y, tid);
+    return lift_ll_horiz_row8(tid);
+}
+
+fn finish_ll_out_ll(z: u32, tile_x: u32, tile_y: u32, tid: u32) {
+    let qrow = tid >> 3u;
+    let seg = tid & 7u;
+    let base0 = (qrow * 2u) * 10u + seg;
+    let base1 = base0 + 10u;
+    let p0 = load_out(base0 + 0u);
+    let p1 = load_out(base0 + 1u);
+    let p2 = load_out(base0 + 2u);
+    let q0 = load_out(base1 + 0u);
+    let q1 = load_out(base1 + 1u);
+    let q2 = load_out(base1 + 2u);
+
+    let e0 = vec2<f32>(p0.y, q0.y) * K;
+    var e1 = vec2<f32>(p1.x, q1.x) * K;
+    var e2 = vec2<f32>(p1.y, q1.y) * K;
+    var e3 = vec2<f32>(p2.x, q2.x) * K;
+    let e4 = vec2<f32>(p2.y, q2.y) * K;
+
+    let o0 = -GAMMA * (e0 + e1);
+    var o1 = -GAMMA * (e1 + e2);
+    var o2 = -GAMMA * (e2 + e3);
+    let o3 = -GAMMA * (e3 + e4);
+
+    e1 = e1 - BETA * (o0 + o1);
+    e2 = e2 - BETA * (o1 + o2);
+    e3 = e3 - BETA * (o2 + o3);
+
+    o1 = o1 - ALPHA * (e1 + e2);
+    o2 = o2 - ALPHA * (e2 + e3);
+
+    let qx = (tile_x >> 1u) + seg * 2u;
+    let qy = (tile_y >> 1u) + qrow;
+    textureStore(ll_out, vec2<u32>(qx, qy), i32(z), vec4<f32>(e1.x, o1.x, e1.y, o1.y));
+    textureStore(ll_out, vec2<u32>(qx + 1u, qy), i32(z), vec4<f32>(e2.x, o2.x, e2.y, o2.y));
+}
+
 fn pack_unorm8_4(v: vec4<f32>) -> u32 {
     let p = vec4<u32>(round(clamp(v + vec4<f32>(DC_SHIFT), vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
     return p.x | (p.y << 8u) | (p.z << 16u) | (p.w << 24u);
@@ -181,4 +225,31 @@ fn main_packed(
     let off = comp.image_offset + (u32(tile_y) + row) * comp.image_stride + word_x;
     packed[off] = pack_unorm8_4(px[0]);
     packed[off + 1u] = pack_unorm8_4(px[1]);
+}
+
+@compute @workgroup_size(128)
+fn main_l1_mixed(
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let packed_id = tile_ids[tex.ll_end - 1u - wg.y];
+    let tile_ix = packed_id & 0xFFFu;
+    let tile_iy = (packed_id >> 16u) & 0x1FFu;
+    let z = (packed_id >> 28u) & 3u;
+    let comp = params.comps[z];
+    let tile_x = i32(tile_ix * 64u) + i32(wg.x) * 32;
+    let tile_y = i32(tile_iy * 32u);
+
+    lift_ll_vertical(z, tile_x, tile_y, tid);
+    if (comp.is_plane == 1u) {
+        let px = lift_ll_horiz_row8(tid);
+        let row = tid >> 2u;
+        let seg = tid & 3u;
+        let word_x = (u32(tile_x) + seg * 8u) >> 2u;
+        let off = comp.image_offset + (u32(tile_y) + row) * comp.image_stride + word_x;
+        packed[off] = pack_unorm8_4(px[0]);
+        packed[off + 1u] = pack_unorm8_4(px[1]);
+        return;
+    }
+    finish_ll_out_ll(z, u32(tile_x), u32(tile_y), tid);
 }

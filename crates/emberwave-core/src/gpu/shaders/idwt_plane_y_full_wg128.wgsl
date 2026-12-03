@@ -54,20 +54,23 @@ fn store_smem(idx: u32, v: vec2<f32>) {
     smem[idx] = pack2x16float(v);
 }
 
-struct Strip4x2 {
+struct Strip6x2 {
     r0: u32,
     r1: u32,
     r2: u32,
     r3: u32,
+    r4: u32,
+    r5: u32,
 }
 
-fn lift4x2_full(base0: u32, base1: u32) -> Strip4x2 {
+fn lift6x2_full(base0: u32, base1: u32) -> Strip6x2 {
     let p0 = load_smem(base0 + 0u);
     let p1 = load_smem(base0 + 1u);
     let p2 = load_smem(base0 + 2u);
     let p3 = load_smem(base0 + 3u);
     let p4 = load_smem(base0 + 4u);
     let p5 = load_smem(base0 + 5u);
+    let p6 = load_smem(base0 + 6u);
 
     let q0 = load_smem(base1 + 0u);
     let q1 = load_smem(base1 + 1u);
@@ -75,6 +78,7 @@ fn lift4x2_full(base0: u32, base1: u32) -> Strip4x2 {
     let q3 = load_smem(base1 + 3u);
     let q4 = load_smem(base1 + 4u);
     let q5 = load_smem(base1 + 5u);
+    let q6 = load_smem(base1 + 6u);
 
     let v1 = vec2<f32>(p0.y, q0.y) * INV_K;
     var v2 = vec2<f32>(p1.x, q1.x) * K;
@@ -86,31 +90,39 @@ fn lift4x2_full(base0: u32, base1: u32) -> Strip4x2 {
     var v8 = vec2<f32>(p4.x, q4.x) * K;
     var v9 = vec2<f32>(p4.y, q4.y) * INV_K;
     var v10 = vec2<f32>(p5.x, q5.x) * K;
-    let v11 = vec2<f32>(p5.y, q5.y) * INV_K;
+    var v11 = vec2<f32>(p5.y, q5.y) * INV_K;
+    var v12 = vec2<f32>(p6.x, q6.x) * K;
+    let v13 = vec2<f32>(p6.y, q6.y) * INV_K;
 
     v2 = v2 - DELTA * (v1 + v3);
     v4 = v4 - DELTA * (v3 + v5);
     v6 = v6 - DELTA * (v5 + v7);
     v8 = v8 - DELTA * (v7 + v9);
     v10 = v10 - DELTA * (v9 + v11);
+    v12 = v12 - DELTA * (v11 + v13);
 
     v3 = v3 - GAMMA * (v2 + v4);
     v5 = v5 - GAMMA * (v4 + v6);
     v7 = v7 - GAMMA * (v6 + v8);
     v9 = v9 - GAMMA * (v8 + v10);
+    v11 = v11 - GAMMA * (v10 + v12);
 
     v4 = v4 - BETA * (v3 + v5);
     v6 = v6 - BETA * (v5 + v7);
     v8 = v8 - BETA * (v7 + v9);
+    v10 = v10 - BETA * (v9 + v11);
 
     v5 = v5 - ALPHA * (v4 + v6);
     v7 = v7 - ALPHA * (v6 + v8);
+    v9 = v9 - ALPHA * (v8 + v10);
 
-    return Strip4x2(
+    return Strip6x2(
         pack2x16float(v4),
         pack2x16float(v5),
         pack2x16float(v6),
         pack2x16float(v7),
+        pack2x16float(v8),
+        pack2x16float(v9),
     );
 }
 
@@ -145,29 +157,29 @@ fn lift_full_tile_row8(tile_x: i32, tile_y: i32, tid: u32) -> mat2x4<f32> {
     }
     workgroupBarrier();
 
-    let cp0 = tid >> 3u;
-    let seg_v = tid & 7u;
-    let yp = seg_v * 2u;
-    let s0 = lift4x2_full((cp0 * 2u) * 20u + yp, (cp0 * 2u + 1u) * 20u + yp);
-    var s1: Strip4x2;
-    let has_extra = tid < 32u;
-    if (has_extra) {
-        let cp1 = 16u + cp0;
-        s1 = lift4x2_full((cp1 * 2u) * 20u + yp, (cp1 * 2u + 1u) * 20u + yp);
+    var s0: Strip6x2;
+    let active_v = tid < 120u;
+    let cp0 = tid / 6u;
+    let seg_v = tid - cp0 * 6u;
+    if (active_v) {
+        let yp = min(seg_v * 3u, 13u);
+        s0 = lift6x2_full((cp0 * 2u) * 20u + yp, (cp0 * 2u + 1u) * 20u + yp);
     }
     workgroupBarrier();
 
-    let y0 = seg_v * 4u;
-    smem[(y0 + 0u) * 20u + cp0] = s0.r0;
-    smem[(y0 + 1u) * 20u + cp0] = s0.r1;
-    smem[(y0 + 2u) * 20u + cp0] = s0.r2;
-    smem[(y0 + 3u) * 20u + cp0] = s0.r3;
-    if (has_extra) {
-        let cp1 = 16u + cp0;
-        smem[(y0 + 0u) * 20u + cp1] = s1.r0;
-        smem[(y0 + 1u) * 20u + cp1] = s1.r1;
-        smem[(y0 + 2u) * 20u + cp1] = s1.r2;
-        smem[(y0 + 3u) * 20u + cp1] = s1.r3;
+    if (active_v) {
+        if (seg_v < 5u) {
+            let y0 = seg_v * 6u;
+            smem[(y0 + 0u) * 20u + cp0] = s0.r0;
+            smem[(y0 + 1u) * 20u + cp0] = s0.r1;
+            smem[(y0 + 2u) * 20u + cp0] = s0.r2;
+            smem[(y0 + 3u) * 20u + cp0] = s0.r3;
+            smem[(y0 + 4u) * 20u + cp0] = s0.r4;
+            smem[(y0 + 5u) * 20u + cp0] = s0.r5;
+        } else {
+            smem[30u * 20u + cp0] = s0.r4;
+            smem[31u * 20u + cp0] = s0.r5;
+        }
     }
     workgroupBarrier();
 

@@ -974,7 +974,7 @@ fn the_wg128_texture_shaders_validate_without_subgroups() {
             shader_sources::IDWT_PLANE_Y_LL_WG128.to_owned(),
             f16_in_f32,
             &[("smem_in", 800u32), ("smem_out", 1280u32)][..],
-            &["main_packed"][..],
+            &["main_packed", "main_l1_mixed"][..],
         ),
         (
             "idwt_plane_y_ll_wg128_f16",
@@ -983,14 +983,19 @@ fn the_wg128_texture_shaders_validate_without_subgroups() {
             ),
             f16_native,
             &[("smem_in", 800u32), ("smem_out", 1280u32)][..],
-            &["main_packed"][..],
+            &["main_packed", "main_l1_mixed"][..],
         ),
         (
             "idwt_plane_y_ll_wg128_r8",
             shader_sources::IDWT_PLANE_Y_LL_WG128_R8.to_owned(),
             f16_in_f32,
             &[("smem_in", 800u32), ("smem_out", 1280u32)][..],
-            &["main_packed", "main"][..],
+            &[
+                "main_packed",
+                "main_l1_mixed",
+                "main",
+                "main_l1_mixed_store",
+            ][..],
         ),
         (
             "idwt_plane_y_ll_wg128_r8_f16",
@@ -999,7 +1004,12 @@ fn the_wg128_texture_shaders_validate_without_subgroups() {
             ),
             f16_native,
             &[("smem_in", 800u32), ("smem_out", 1280u32)][..],
-            &["main_packed", "main"][..],
+            &[
+                "main_packed",
+                "main_l1_mixed",
+                "main",
+                "main_l1_mixed_store",
+            ][..],
         ),
         (
             "idwt_plane_y_full_wg128",

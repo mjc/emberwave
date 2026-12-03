@@ -87,12 +87,16 @@ fn main(
     }
 
     let ll_only = (tile_mode == 1u) || (tile_mode == 2u && mask == 0u);
-    fill_and_vertical(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
+    let interior = (tile_x >= 4) && (tile_x + 36 <= iw) && (tile_y >= 4) && (tile_y + 36 <= ih);
+    let lh_only = interior && (tile_mode == 2u) && (mask == 2u);
+    let hl_only = interior && (tile_mode == 2u) && (mask == 1u);
+    let horiz_ll_only = ll_only || lh_only;
+    fill_and_vertical(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, interior, ll_only, lh_only, hl_only);
     if (comp.is_plane == 1u) {
-        finish_store(z, comp, u32(tile_x), u32(tile_y), tid, ll_only);
+        finish_store(z, comp, u32(tile_x), u32(tile_y), tid, horiz_ll_only);
         return;
     }
-    finish_ll_out(z, u32(tile_x), u32(tile_y), tid, ll_only);
+    finish_ll_out(z, u32(tile_x), u32(tile_y), tid, horiz_ll_only);
 }
 
 @compute @workgroup_size(128)
@@ -116,8 +120,12 @@ fn main_plane_store(
     }
 
     let ll_only = (tile_mode == 1u) || (tile_mode == 2u && mask == 0u);
-    fill_and_vertical(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
-    finish_store(z, comp, u32(tile_x), u32(tile_y), tid, ll_only);
+    let interior = (tile_x >= 4) && (tile_x + 36 <= iw) && (tile_y >= 4) && (tile_y + 36 <= ih);
+    let lh_only = interior && (tile_mode == 2u) && (mask == 2u);
+    let hl_only = interior && (tile_mode == 2u) && (mask == 1u);
+    let horiz_ll_only = ll_only || lh_only;
+    fill_and_vertical(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, interior, ll_only, lh_only, hl_only);
+    finish_store(z, comp, u32(tile_x), u32(tile_y), tid, horiz_ll_only);
 }
 
 fn store_plane_y_row4(x0: u32, y: u32, full_tile: bool, pw: u32, ph: u32, v: vec4<f32>) {
@@ -158,10 +166,14 @@ fn main_plane_y_store(
     }
 
     let ll_only = (tile_mode == 1u) || (tile_mode == 2u && mask == 0u);
-    fill_and_vertical(0u, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
+    let interior = (tile_x >= 4) && (tile_x + 36 <= iw) && (tile_y >= 4) && (tile_y + 36 <= ih);
+    let lh_only = interior && (tile_mode == 2u) && (mask == 2u);
+    let hl_only = interior && (tile_mode == 2u) && (mask == 1u);
+    let horiz_ll_only = ll_only || lh_only;
+    fill_and_vertical(0u, tile_x, tile_y, iw, ih, tid, tile_mode, mask, interior, ll_only, lh_only, hl_only);
     let row = tid >> 2u;
     let seg = tid & 3u;
-    let px = lift_row8(row, seg, ll_only);
+    let px = lift_row8(row, seg, horiz_ll_only);
     let x0 = u32(tile_x) + seg * 8u;
     let y = u32(tile_y) + row;
     let pw = comp.plane_width;

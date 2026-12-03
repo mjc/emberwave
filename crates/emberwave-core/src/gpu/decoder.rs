@@ -249,6 +249,7 @@ struct FastTiles {
     l0_full_count: u32,
     l0_masked_count: u32,
     l0_ll_count: u32,
+    l1_ll_count: u32,
     full_words: Vec<u32>,
     scratch_words: Vec<u32>,
     masked_spans: Vec<cull::MaskedBandSpans>,
@@ -356,6 +357,9 @@ enum PlaneFill {
         /// Level-1 mixed pipeline for YUV420 (writes Y lowpass and packed 8-bit
         /// chroma planes in one pass).
         mixed_pipeline: Option<wgpu::ComputePipeline>,
+        /// Level-1 interior pure-LL mixed pipeline for 128-wide non-subgroup GPUs
+        /// (2,080 B workgroup memory, 2 barriers, no coded atlas reads).
+        l1_ll_pipeline: Option<wgpu::ComputePipeline>,
         /// Dedicated level-0 masked bind group for `main_plane_y`, pointing at `l0_masked_region`.
         plane_y_masked_bind_group: Option<wgpu::BindGroup>,
         bind_groups: Box<[Option<wgpu::BindGroup>; DECOMPOSITION_LEVELS]>,
@@ -1041,6 +1045,7 @@ impl Decoder {
                     l0_full_count: full_l0_interior_count,
                     l0_masked_count: full_l0_border_count,
                     l0_ll_count: 0,
+                    l1_ll_count: 0,
                     full_words,
                     scratch_words,
                     masked_spans: plan.masked_spans,
@@ -2276,6 +2281,9 @@ impl Decoder {
                 plane_ll_stage,
                 plane_full_stage,
                 &stages.mixed,
+                yuv420_plane_y
+                    .then_some(stages.l1_ll_mixed.as_ref())
+                    .flatten(),
                 &coarse_stages,
                 targets,
                 yuv420_plane_y,
@@ -2335,6 +2343,7 @@ impl Decoder {
                 coarse_pipeline: None,
                 coarse_f16_pipeline: None,
                 mixed_pipeline: None,
+                l1_ll_pipeline: None,
                 plane_y_masked_bind_group: None,
                 bind_groups,
                 fast_tiles: false,
@@ -2406,6 +2415,7 @@ impl Decoder {
         plane_ll_stage: Option<&Stage>,
         plane_full_stage: Option<&Stage>,
         mixed_stage: &Stage,
+        l1_ll_stage: Option<&Stage>,
         coarse_stages: &CoarseTextureStages,
         targets: [&wgpu::TextureView; 3],
         yuv420_plane_y: bool,
@@ -2558,6 +2568,7 @@ impl Decoder {
                 coarse_pipeline: Some(coarse_stages.f32_out.pipeline.clone()),
                 coarse_f16_pipeline: Some(coarse_stages.f16_out.pipeline.clone()),
                 mixed_pipeline: Some(mixed_stage.pipeline.clone()),
+                l1_ll_pipeline: l1_ll_stage.map(|stage| stage.pipeline.clone()),
                 plane_y_masked_bind_group,
                 bind_groups,
                 fast_tiles: true,
@@ -2763,6 +2774,9 @@ impl Decoder {
                 coarse_pipeline: Some(coarse_stages.f32_out.pipeline.clone()),
                 coarse_f16_pipeline: Some(coarse_stages.f16_out.pipeline.clone()),
                 mixed_pipeline: Some(stages.mixed.pipeline.clone()),
+                l1_ll_pipeline: yuv420_plane_y
+                    .then(|| stages.l1_ll_mixed.as_ref().map(|s| s.pipeline.clone()))
+                    .flatten(),
                 plane_y_masked_bind_group,
                 bind_groups,
                 fast_tiles: true,
@@ -2881,6 +2895,7 @@ impl Decoder {
             fast.l0_full_count = fast.full_l0_interior_count;
             fast.l0_masked_count = fast.full_l0_border_count;
             fast.l0_ll_count = 0;
+            fast.l1_ll_count = 0;
             fast.frame_tile_mode = FrameTileMode::Full;
             let push_full_copies = |tile_copies: &mut Vec<(u64, u64, u64)>,
                                     base_words_len: usize,
@@ -2951,10 +2966,35 @@ impl Decoder {
                 split_l0_y.then_some(l0_masked_word_offset),
             );
             fast.counts = fast.full_counts;
+            fast.l1_ll_count = 0;
             if split_l0_y {
                 fast.l0_full_count = partition.full;
                 fast.l0_masked_count = partition.masked;
                 fast.l0_ll_count = partition.ll;
+                if self.texture_wg128 {
+                    let l1_index = DECOMPOSITION_LEVELS - 2;
+                    let l1_start = (fast.regions[l1_index].offset / 4) as usize;
+                    let l1_len = fast.full_counts[l1_index] as usize;
+                    let (l1_pw, l1_ph) = self.assembler.layout().plane_size(Component::Cb);
+                    let l1_slice = &mut dst_words[l1_start..l1_start + l1_len];
+                    let mut front = 0usize;
+                    let mut back = l1_len;
+                    while front < back {
+                        let w = u32::from_le(l1_slice[front]);
+                        let mode = w >> 30;
+                        let tx = w & 0xFFF;
+                        let ty = (w >> 16) & 0x1FF;
+                        let interior =
+                            tx >= 1 && tx * 64 + 68 <= l1_pw && ty >= 1 && ty * 32 + 36 <= l1_ph;
+                        if mode == 1 && interior {
+                            back -= 1;
+                            l1_slice.swap(front, back);
+                        } else {
+                            front += 1;
+                        }
+                    }
+                    fast.l1_ll_count = (l1_len - back) as u32;
+                }
             } else {
                 fast.l0_full_count = l0_full;
                 fast.l0_masked_count = 0;
@@ -2991,6 +3031,7 @@ impl Decoder {
             fast.l0_full_count = 0;
             fast.l0_masked_count = 0;
             fast.l0_ll_count = 0;
+            fast.l1_ll_count = 0;
             fast.frame_tile_mode = FrameTileMode::Empty;
         } else {
             fast.frame_tile_mode = FrameTileMode::Sparse;
@@ -3199,6 +3240,7 @@ impl Decoder {
                 fast.l0_masked_count = 0;
             }
             fast.l0_ll_count = 0;
+            fast.l1_ll_count = 0;
             fast.tile_upload = if wrote_direct {
                 TileUploadSource::Direct(total_words)
             } else {
@@ -3805,6 +3847,7 @@ impl Decoder {
             coarse_pipeline,
             coarse_f16_pipeline,
             mixed_pipeline,
+            l1_ll_pipeline,
             plane_y_masked_bind_group,
             stores,
             fast_tiles,
@@ -3817,6 +3860,7 @@ impl Decoder {
                 coarse_pipeline,
                 coarse_f16_pipeline,
                 mixed_pipeline,
+                l1_ll_pipeline,
                 plane_y_masked_bind_group,
                 bind_groups,
                 fast_tiles,
@@ -3828,11 +3872,13 @@ impl Decoder {
                 coarse_pipeline.as_ref(),
                 coarse_f16_pipeline.as_ref(),
                 mixed_pipeline.as_ref(),
+                l1_ll_pipeline.as_ref(),
                 plane_y_masked_bind_group.as_ref(),
                 bind_groups.as_slice(),
                 *fast_tiles,
             ),
             _ => (
+                None,
                 None,
                 None,
                 None,
@@ -3880,6 +3926,22 @@ impl Decoder {
                         pass.dispatch_workgroups(2, fast.l0_masked_count, 1);
                     }
                     return;
+                }
+            }
+            if decomposition == 1 && stage.writes_plane && fast_tiles && self.texture_idwt {
+                if let (Some(fast), Some(l1_ll)) = (self.fast.as_ref(), l1_ll_pipeline) {
+                    if fast.l1_ll_count > 0 {
+                        pass.set_pipeline(l1_ll);
+                        pass.set_bind_group(0, bind_group, &[]);
+                        pass.dispatch_workgroups(2, fast.l1_ll_count, 1);
+                        let rest = fast.counts[index].saturating_sub(fast.l1_ll_count);
+                        if rest > 0 {
+                            pass.set_pipeline(pipeline);
+                            pass.set_bind_group(0, bind_group, &[]);
+                            pass.dispatch_workgroups(2, rest, 1);
+                        }
+                        return;
+                    }
                 }
             }
             pass.set_pipeline(pipeline);

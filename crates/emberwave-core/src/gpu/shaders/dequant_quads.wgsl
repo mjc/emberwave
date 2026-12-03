@@ -378,22 +378,15 @@ fn dequant_main(
             sign_bits = sign_bits | (payload[word + 1u] << (32u - shift));
         }
 
-        let s1 = nz_mask & 0x01u;
-        let s2 = countOneBits(nz_mask & 0x03u);
-        let s3 = countOneBits(nz_mask & 0x07u);
-        let s4 = countOneBits(nz_mask & 0x0fu);
-        let s5 = countOneBits(nz_mask & 0x1fu);
-        let s6 = countOneBits(nz_mask & 0x3fu);
-        let s7 = countOneBits(nz_mask & 0x7fu);
-
-        v0 = select(0.0, signed_value(m0, scale, sign_bits & 1u), m0 != 0u);
-        v1 = select(0.0, signed_value(m1, scale, (sign_bits >> s1) & 1u), m1 != 0u);
-        v2 = select(0.0, signed_value(m2, scale, (sign_bits >> s2) & 1u), m2 != 0u);
-        v3 = select(0.0, signed_value(m3, scale, (sign_bits >> s3) & 1u), m3 != 0u);
-        v4 = select(0.0, signed_value(m4, scale, (sign_bits >> s4) & 1u), m4 != 0u);
-        v5 = select(0.0, signed_value(m5, scale, (sign_bits >> s5) & 1u), m5 != 0u);
-        v6 = select(0.0, signed_value(m6, scale, (sign_bits >> s6) & 1u), m6 != 0u);
-        v7 = select(0.0, signed_value(m7, scale, (sign_bits >> s7) & 1u), m7 != 0u);
+        var sb = sign_bits;
+        if (m0 != 0u) { v0 = signed_value(m0, scale, sb & 1u); sb = sb >> 1u; }
+        if (m1 != 0u) { v1 = signed_value(m1, scale, sb & 1u); sb = sb >> 1u; }
+        if (m2 != 0u) { v2 = signed_value(m2, scale, sb & 1u); sb = sb >> 1u; }
+        if (m3 != 0u) { v3 = signed_value(m3, scale, sb & 1u); sb = sb >> 1u; }
+        if (m4 != 0u) { v4 = signed_value(m4, scale, sb & 1u); sb = sb >> 1u; }
+        if (m5 != 0u) { v5 = signed_value(m5, scale, sb & 1u); sb = sb >> 1u; }
+        if (m6 != 0u) { v6 = signed_value(m6, scale, sb & 1u); sb = sb >> 1u; }
+        if (m7 != 0u) { v7 = signed_value(m7, scale, sb & 1u); }
     }
 
     // Only write if this subblock has non-zero coefficients or its 8x8 block had

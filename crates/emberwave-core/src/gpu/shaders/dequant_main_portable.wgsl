@@ -47,45 +47,46 @@ fn scan_subblock_counts(
     workgroupBarrier();
 
     if (tid < 16u) {
-        let base = tid << 3u;
-        let c0 = sb_counts[base + 0u];
-        let c1 = sb_counts[base + 1u];
-        let c2 = sb_counts[base + 2u];
-        let c3 = sb_counts[base + 3u];
-        let c4 = sb_counts[base + 4u];
-        let c5 = sb_counts[base + 5u];
-        let c6 = sb_counts[base + 6u];
-        let c7 = sb_counts[base + 7u];
-        sb_counts[base + 0u] = 0u;
-        let s1 = c0;
-        sb_counts[base + 1u] = s1;
-        let s2 = s1 + c1;
-        sb_counts[base + 2u] = s2;
-        let s3 = s2 + c2;
-        sb_counts[base + 3u] = s3;
-        let s4 = s3 + c3;
-        sb_counts[base + 4u] = s4;
-        let s5 = s4 + c4;
-        sb_counts[base + 5u] = s5;
-        let s6 = s5 + c5;
-        sb_counts[base + 6u] = s6;
-        let s7 = s6 + c6;
-        sb_counts[base + 7u] = s7;
-        block8_sign_prefix[tid] = s7 + c7;
-    }
-    workgroupBarrier();
-
-    if (tid == 0u) {
-        var acc = 0u;
-        for (var i = 0u; i < 16u; i = i + 1u) {
-            let v = block8_sign_prefix[i];
-            block8_sign_prefix[i] = acc;
-            acc = acc + v;
+        if (((ballot >> tid) & 1u) == 0u) {
+            block8_sign_prefix[tid] = 0u;
+        } else {
+            let base = tid << 3u;
+            let c0 = sb_counts[base + 0u];
+            let c1 = sb_counts[base + 1u];
+            let c2 = sb_counts[base + 2u];
+            let c3 = sb_counts[base + 3u];
+            let c4 = sb_counts[base + 4u];
+            let c5 = sb_counts[base + 5u];
+            let c6 = sb_counts[base + 6u];
+            let c7 = sb_counts[base + 7u];
+            sb_counts[base + 0u] = 0u;
+            let s1 = c0;
+            sb_counts[base + 1u] = s1;
+            let s2 = s1 + c1;
+            sb_counts[base + 2u] = s2;
+            let s3 = s2 + c2;
+            sb_counts[base + 3u] = s3;
+            let s4 = s3 + c3;
+            sb_counts[base + 4u] = s4;
+            let s5 = s4 + c4;
+            sb_counts[base + 5u] = s5;
+            let s6 = s5 + c5;
+            sb_counts[base + 6u] = s6;
+            let s7 = s6 + c6;
+            sb_counts[base + 7u] = s7;
+            block8_sign_prefix[tid] = s7 + c7;
         }
     }
     workgroupBarrier();
 
-    return block8_sign_prefix[block8] + sb_counts[tid];
+    if (count == 0u) {
+        return 0u;
+    }
+    var b8_off = 0u;
+    for (var i = 0u; i < block8; i = i + 1u) {
+        b8_off = b8_off + block8_sign_prefix[i];
+    }
+    return b8_off + sb_counts[tid];
 }
 
 @compute @workgroup_size(128)

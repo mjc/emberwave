@@ -177,6 +177,7 @@ pub(crate) struct TextureStages {
     pub ll_out: Stage,
     pub plane: Stage,
     pub mixed: Stage,
+    pub l1_ll_mixed: Option<Stage>,
     pub plane_y: Stage,
     pub plane_y_ll: Stage,
     pub plane_y_full: Stage,
@@ -188,6 +189,7 @@ pub(crate) struct PackedTextureStages {
     pub ll_out: Stage,
     pub plane_packed: Stage,
     pub mixed: Stage,
+    pub l1_ll_mixed: Option<Stage>,
     pub plane_y: Stage,
     pub plane_y_ll: Stage,
     pub plane_y_full: Stage,
@@ -246,32 +248,40 @@ pub(crate) fn texture_shader_wg128_with_native_f16(source: &str) -> String {
                 1,
             )
             .replacen(
-                "struct Strip4x2 {\n\
+                "struct Strip6x2 {\n\
                  \x20   r0: u32,\n\
                  \x20   r1: u32,\n\
                  \x20   r2: u32,\n\
                  \x20   r3: u32,\n\
+                 \x20   r4: u32,\n\
+                 \x20   r5: u32,\n\
                  }",
-                "struct Strip4x2 {\n\
+                "struct Strip6x2 {\n\
                  \x20   r0: vec2<f16>,\n\
                  \x20   r1: vec2<f16>,\n\
                  \x20   r2: vec2<f16>,\n\
                  \x20   r3: vec2<f16>,\n\
+                 \x20   r4: vec2<f16>,\n\
+                 \x20   r5: vec2<f16>,\n\
                  }",
                 1,
             )
             .replacen(
-                "    return Strip4x2(\n\
+                "    return Strip6x2(\n\
                  \x20       pack2x16float(v4),\n\
                  \x20       pack2x16float(v5),\n\
                  \x20       pack2x16float(v6),\n\
                  \x20       pack2x16float(v7),\n\
+                 \x20       pack2x16float(v8),\n\
+                 \x20       pack2x16float(v9),\n\
                  \x20   );",
-                "    return Strip4x2(\n\
+                "    return Strip6x2(\n\
                  \x20       vec2<f16>(v4),\n\
                  \x20       vec2<f16>(v5),\n\
                  \x20       vec2<f16>(v6),\n\
                  \x20       vec2<f16>(v7),\n\
+                 \x20       vec2<f16>(v8),\n\
+                 \x20       vec2<f16>(v9),\n\
                  \x20   );",
                 1,
             );
@@ -677,22 +687,23 @@ pub(crate) fn idwt_texture_stages(
                 uniform_entry(13),
             ],
         );
+        let mixed_entries = [
+            uniform_entry(2),
+            plane_entry(3, PLANE_FORMAT),
+            plane_entry(4, PLANE_FORMAT),
+            plane_entry(5, PLANE_FORMAT),
+            storage_entry(9, true),
+            sampled_array_entry(10),
+            sampled_array_entry(11),
+            storage_array_entry(12, wgpu::TextureFormat::Rgba16Float),
+            uniform_entry(13),
+        ];
         let mixed = create_stage_with_module(
             device,
             &l1_module,
             "idwt texture r8",
             "main",
-            &[
-                uniform_entry(2),
-                plane_entry(3, PLANE_FORMAT),
-                plane_entry(4, PLANE_FORMAT),
-                plane_entry(5, PLANE_FORMAT),
-                storage_entry(9, true),
-                sampled_array_entry(10),
-                sampled_array_entry(11),
-                storage_array_entry(12, wgpu::TextureFormat::Rgba16Float),
-                uniform_entry(13),
-            ],
+            &mixed_entries,
         );
         let plane_y_entries = [
             uniform_entry(2),
@@ -713,12 +724,26 @@ pub(crate) fn idwt_texture_stages(
             },
             &plane_y_entries,
         );
-        let plane_y_ll = create_stage(
+        let plane_y_ll_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("idwt texture r8 plane y ll"),
+            source: wgpu::ShaderSource::Wgsl(plane_y_ll_source),
+        });
+        let plane_y_ll = create_stage_with_module(
             device,
+            &plane_y_ll_module,
             "idwt texture r8 plane y ll",
-            &plane_y_ll_source,
+            "main",
             &plane_y_entries,
         );
+        let l1_ll_mixed = texture_wg128.then(|| {
+            create_stage_with_module(
+                device,
+                &plane_y_ll_module,
+                "idwt texture r8 l1 ll mixed",
+                "main_l1_mixed_store",
+                &mixed_entries,
+            )
+        });
         let plane_y_full = create_stage(
             device,
             "idwt texture r8 plane y full",
@@ -729,6 +754,7 @@ pub(crate) fn idwt_texture_stages(
             ll_out,
             plane,
             mixed,
+            l1_ll_mixed,
             plane_y,
             plane_y_ll,
             plane_y_full,
@@ -797,20 +823,21 @@ pub(crate) fn idwt_packed_texture_stages(
                 uniform_entry(13),
             ],
         );
+        let mixed_entries = [
+            storage_entry(1, false),
+            uniform_entry(2),
+            storage_entry(9, true),
+            sampled_array_entry(10),
+            sampled_array_entry(11),
+            storage_array_entry(12, wgpu::TextureFormat::Rgba16Float),
+            uniform_entry(13),
+        ];
         let mixed = create_stage_with_module(
             device,
             &l1_module,
             "idwt packed texture",
             "main_packed",
-            &[
-                storage_entry(1, false),
-                uniform_entry(2),
-                storage_entry(9, true),
-                sampled_array_entry(10),
-                sampled_array_entry(11),
-                storage_array_entry(12, wgpu::TextureFormat::Rgba16Float),
-                uniform_entry(13),
-            ],
+            &mixed_entries,
         );
         let packed_entries = [
             storage_entry(1, false),
@@ -853,6 +880,15 @@ pub(crate) fn idwt_packed_texture_stages(
             "main_packed",
             &packed_entries,
         );
+        let l1_ll_mixed = texture_wg128.then(|| {
+            create_stage_with_module(
+                device,
+                &plane_y_ll_module,
+                "idwt packed texture l1 ll mixed",
+                "main_l1_mixed",
+                &mixed_entries,
+            )
+        });
         let plane_y_full_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("idwt packed texture plane y full"),
             source: wgpu::ShaderSource::Wgsl(plane_y_full_source),
@@ -868,6 +904,7 @@ pub(crate) fn idwt_packed_texture_stages(
             ll_out,
             plane_packed,
             mixed,
+            l1_ll_mixed,
             plane_y,
             plane_y_ll,
             plane_y_full,
