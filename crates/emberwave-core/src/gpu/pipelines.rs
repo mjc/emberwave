@@ -220,45 +220,190 @@ pub(crate) fn texture_shader_with_native_f16(source: &str, count: usize) -> Stri
     rewritten
 }
 
-/// Rewrites `shared_block` and its `load_in`/`store_in`/`load_out`/`store_out`
-/// accessors in a merged 128-thread fine-level texture iDWT shader from
-/// `array<u32, count>` (`pack2x16float`/`unpack2x16float`) to native
-/// `array<vec2<f16>, count>` with `enable f16;`.
-pub(crate) fn texture_shader_wg128_with_native_f16(source: &str, count: usize) -> String {
-    let from = format!(
-        "var<workgroup> shared_block: array<u32, {count}>;\n\n\
-         fn load_in(row: u32, col: u32) -> vec2<f32> {{\n\
-         \x20   return unpack2x16float(shared_block[row * IN_STRIDE + col]);\n\
-         }}\n\n\
-         fn store_in(row: u32, col: u32, v: vec2<f32>) {{\n\
-         \x20   shared_block[row * IN_STRIDE + col] = pack2x16float(v);\n\
-         }}\n\n\
-         fn load_out(row: u32, col: u32) -> vec2<f32> {{\n\
-         \x20   return unpack2x16float(shared_block[row * OUT_STRIDE + col]);\n\
-         }}\n\n\
-         fn store_out(row: u32, col: u32, v: vec2<f32>) {{\n\
-         \x20   shared_block[row * OUT_STRIDE + col] = pack2x16float(v);\n\
-         }}"
-    );
-    let to = format!(
-        "var<workgroup> shared_block: array<vec2<f16>, {count}>;\n\n\
-         fn load_in(row: u32, col: u32) -> vec2<f32> {{\n\
-         \x20   return vec2<f32>(shared_block[row * IN_STRIDE + col]);\n\
-         }}\n\n\
-         fn store_in(row: u32, col: u32, v: vec2<f32>) {{\n\
-         \x20   shared_block[row * IN_STRIDE + col] = vec2<f16>(v);\n\
-         }}\n\n\
-         fn load_out(row: u32, col: u32) -> vec2<f32> {{\n\
-         \x20   return vec2<f32>(shared_block[row * OUT_STRIDE + col]);\n\
-         }}\n\n\
-         fn store_out(row: u32, col: u32, v: vec2<f32>) {{\n\
-         \x20   shared_block[row * OUT_STRIDE + col] = vec2<f16>(v);\n\
-         }}"
-    );
-    let body = source.replacen(&from, &to, 1);
+/// Rewrites `smem` / `smem_in` / `smem_out` and their `pack2x16float` /
+/// `unpack2x16float` helpers in a 32x32 `@workgroup_size(128)` texture iDWT
+/// shader to native `vec2<f16>` workgroup storage with `enable f16;`.
+pub(crate) fn texture_shader_wg128_with_native_f16(source: &str) -> String {
+    let mut body = source.to_owned();
+    if body.contains("var<workgroup> smem: array<u32, 800>;") {
+        body = body
+            .replacen(
+                "var<workgroup> smem: array<u32, 800>;\n\n\
+                 fn load_smem(idx: u32) -> vec2<f32> {\n\
+                 \x20   return unpack2x16float(smem[idx]);\n\
+                 }\n\n\
+                 fn store_smem(idx: u32, v: vec2<f32>) {\n\
+                 \x20   smem[idx] = pack2x16float(v);\n\
+                 }",
+                "var<workgroup> smem: array<vec2<f16>, 800>;\n\n\
+                 fn load_smem(idx: u32) -> vec2<f32> {\n\
+                 \x20   return vec2<f32>(smem[idx]);\n\
+                 }\n\n\
+                 fn store_smem(idx: u32, v: vec2<f32>) {\n\
+                 \x20   smem[idx] = vec2<f16>(v);\n\
+                 }",
+                1,
+            )
+            .replacen(
+                "struct Strip4x2 {\n\
+                 \x20   r0: u32,\n\
+                 \x20   r1: u32,\n\
+                 \x20   r2: u32,\n\
+                 \x20   r3: u32,\n\
+                 }",
+                "struct Strip4x2 {\n\
+                 \x20   r0: vec2<f16>,\n\
+                 \x20   r1: vec2<f16>,\n\
+                 \x20   r2: vec2<f16>,\n\
+                 \x20   r3: vec2<f16>,\n\
+                 }",
+                1,
+            )
+            .replacen(
+                "    return Strip4x2(\n\
+                 \x20       pack2x16float(v4),\n\
+                 \x20       pack2x16float(v5),\n\
+                 \x20       pack2x16float(v6),\n\
+                 \x20       pack2x16float(v7),\n\
+                 \x20   );",
+                "    return Strip4x2(\n\
+                 \x20       vec2<f16>(v4),\n\
+                 \x20       vec2<f16>(v5),\n\
+                 \x20       vec2<f16>(v6),\n\
+                 \x20       vec2<f16>(v7),\n\
+                 \x20   );",
+                1,
+            );
+        if body.contains("var r0 = 0u;") {
+            body = body
+                .replacen(
+                    "        var r0 = 0u;\n\
+                     \x20       var r1 = 0u;\n\
+                     \x20       var r2 = 0u;\n\
+                     \x20       var r3 = 0u;",
+                    "        var r0 = vec2<f16>(0.0h);\n\
+                     \x20       var r1 = vec2<f16>(0.0h);\n\
+                     \x20       var r2 = vec2<f16>(0.0h);\n\
+                     \x20       var r3 = vec2<f16>(0.0h);",
+                    1,
+                )
+                .replacen(
+                    "            r0 = pack2x16float(vec2<f32>(e1, o1));\n\
+                     \x20           r1 = pack2x16float(vec2<f32>(e2, o2));\n\
+                     \x20           r2 = pack2x16float(vec2<f32>(e3, o3));\n\
+                     \x20           r3 = pack2x16float(vec2<f32>(e4, o4));",
+                    "            r0 = vec2<f16>(f16(e1), f16(o1));\n\
+                     \x20           r1 = vec2<f16>(f16(e2), f16(o2));\n\
+                     \x20           r2 = vec2<f16>(f16(e3), f16(o3));\n\
+                     \x20           r3 = vec2<f16>(f16(e4), f16(o4));",
+                    1,
+                )
+                .replacen(
+                    "            let u0 = unpack2x16float(r0);\n\
+                     \x20           let u1 = unpack2x16float(r1);\n\
+                     \x20           let u2 = unpack2x16float(r2);\n\
+                     \x20           let u3 = unpack2x16float(r3);\n\
+                     \x20           store_smem((y0 + 0u) * 20u + cp, vec2<f32>(u0.x, 0.0));\n\
+                     \x20           store_smem((y0 + 1u) * 20u + cp, vec2<f32>(u0.y, 0.0));\n\
+                     \x20           store_smem((y0 + 2u) * 20u + cp, vec2<f32>(u1.x, 0.0));\n\
+                     \x20           store_smem((y0 + 3u) * 20u + cp, vec2<f32>(u1.y, 0.0));\n\
+                     \x20           store_smem((y0 + 4u) * 20u + cp, vec2<f32>(u2.x, 0.0));\n\
+                     \x20           store_smem((y0 + 5u) * 20u + cp, vec2<f32>(u2.y, 0.0));\n\
+                     \x20           store_smem((y0 + 6u) * 20u + cp, vec2<f32>(u3.x, 0.0));\n\
+                     \x20           store_smem((y0 + 7u) * 20u + cp, vec2<f32>(u3.y, 0.0));",
+                    "            smem[(y0 + 0u) * 20u + cp] = vec2<f16>(r0.x, 0.0h);\n\
+                     \x20           smem[(y0 + 1u) * 20u + cp] = vec2<f16>(r0.y, 0.0h);\n\
+                     \x20           smem[(y0 + 2u) * 20u + cp] = vec2<f16>(r1.x, 0.0h);\n\
+                     \x20           smem[(y0 + 3u) * 20u + cp] = vec2<f16>(r1.y, 0.0h);\n\
+                     \x20           smem[(y0 + 4u) * 20u + cp] = vec2<f16>(r2.x, 0.0h);\n\
+                     \x20           smem[(y0 + 5u) * 20u + cp] = vec2<f16>(r2.y, 0.0h);\n\
+                     \x20           smem[(y0 + 6u) * 20u + cp] = vec2<f16>(r3.x, 0.0h);\n\
+                     \x20           smem[(y0 + 7u) * 20u + cp] = vec2<f16>(r3.y, 0.0h);",
+                    1,
+                );
+        }
+    } else {
+        body = body.replacen(
+            "var<workgroup> smem_in: array<u32, 200>;\n\
+             // 32 rows x 10 even x-pairs = 320 packed f16 pairs (1,280 bytes).\n\
+             var<workgroup> smem_out: array<u32, 320>;\n\n\
+             fn load_in(idx: u32) -> vec2<f32> {\n\
+             \x20   return unpack2x16float(smem_in[idx]);\n\
+             }\n\n\
+             fn store_in(idx: u32, v: vec2<f32>) {\n\
+             \x20   smem_in[idx] = pack2x16float(v);\n\
+             }\n\n\
+             fn load_out(idx: u32) -> vec2<f32> {\n\
+             \x20   return unpack2x16float(smem_out[idx]);\n\
+             }\n\n\
+             fn store_out(idx: u32, v: vec2<f32>) {\n\
+             \x20   smem_out[idx] = pack2x16float(v);\n\
+             }",
+            "var<workgroup> smem_in: array<vec2<f16>, 200>;\n\
+             // 32 rows x 10 even x-pairs = 320 packed f16 pairs (1,280 bytes).\n\
+             var<workgroup> smem_out: array<vec2<f16>, 320>;\n\n\
+             fn load_in(idx: u32) -> vec2<f32> {\n\
+             \x20   return vec2<f32>(smem_in[idx]);\n\
+             }\n\n\
+             fn store_in(idx: u32, v: vec2<f32>) {\n\
+             \x20   smem_in[idx] = vec2<f16>(v);\n\
+             }\n\n\
+             fn load_out(idx: u32) -> vec2<f32> {\n\
+             \x20   return vec2<f32>(smem_out[idx]);\n\
+             }\n\n\
+             fn store_out(idx: u32, v: vec2<f32>) {\n\
+             \x20   smem_out[idx] = vec2<f16>(v);\n\
+             }",
+            1,
+        );
+    }
     let rewritten = format!("enable f16;\n{body}");
     debug_assert_ne!(rewritten, format!("enable f16;\n{source}"));
     rewritten
+}
+
+/// Derives the coarse-level (`>= 2`) `@workgroup_size(128)` shader from
+/// `idwt_tex_l1_wg128.wgsl` by dropping the `packed` plane entry points and
+/// keeping `main_ll_out` as `main` targeting `rgba32float`.
+pub(crate) fn texture_shader_wg128_coarse(shader_f16: bool) -> String {
+    let raw = shader_sources::IDWT_TEX_L1_WG128;
+    let i_row8 = raw
+        .find("fn lift_row8(")
+        .expect("idwt_tex_l1_wg128 has lift_row8");
+    let i_ll = raw
+        .find("fn finish_ll_out(")
+        .expect("idwt_tex_l1_wg128 has finish_ll_out");
+    let i_mp = raw
+        .find("@compute @workgroup_size(128)\nfn main_packed(")
+        .expect("idwt_tex_l1_wg128 has main_packed");
+    let i_ml = raw
+        .find("@compute @workgroup_size(128)\nfn main_ll_out(")
+        .expect("idwt_tex_l1_wg128 has main_ll_out");
+    let i_mplane = raw
+        .find("@compute @workgroup_size(128)\nfn main_plane(")
+        .expect("idwt_tex_l1_wg128 has main_plane");
+    let mut s = String::with_capacity(raw.len());
+    s.push_str(&raw[..i_row8]);
+    s.push_str(&raw[i_ll..i_mp]);
+    s.push_str(&raw[i_ml..i_mplane]);
+    let s = s
+        .replacen(
+            "@group(0) @binding(1) var<storage, read_write> packed: array<u32>;\n",
+            "",
+            1,
+        )
+        .replacen("const DC_SHIFT: f32 = 0.5;\n", "", 1)
+        .replacen(
+            "texture_storage_2d_array<rgba16float, write>",
+            "texture_storage_2d_array<rgba32float, write>",
+            1,
+        )
+        .replacen("fn main_ll_out(", "fn main(", 1);
+    if shader_f16 {
+        texture_shader_wg128_with_native_f16(&s)
+    } else {
+        s
+    }
 }
 
 /// Rewrites a texture iDWT shader to drop the 4x4 `subgroupShuffleXor` output
@@ -441,13 +586,11 @@ fn prepare_texture_shader(
     }
 }
 
-fn prepare_texture_shader_wg128(
-    source: &'static str,
-    f16_count: Option<usize>,
-) -> Cow<'static, str> {
-    match f16_count {
-        Some(count) => texture_shader_wg128_with_native_f16(source, count).into(),
-        None => source.into(),
+fn prepare_texture_shader_wg128(source: &'static str, shader_f16: bool) -> Cow<'static, str> {
+    if shader_f16 {
+        texture_shader_wg128_with_native_f16(source).into()
+    } else {
+        source.into()
     }
 }
 
@@ -457,13 +600,8 @@ pub(crate) fn idwt_texture_stages(
     subgroup_quads: bool,
     texture_wg128: bool,
 ) -> Result<TextureStages, GpuError> {
-    let tex_source =
-        prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX_R8, None, subgroup_quads);
     let l1_source = if texture_wg128 {
-        prepare_texture_shader_wg128(
-            shader_sources::IDWT_TEX_L1_WG128_R8,
-            shader_f16.then_some(1476),
-        )
+        prepare_texture_shader_wg128(shader_sources::IDWT_TEX_L1_WG128_R8, shader_f16)
     } else {
         prepare_texture_shader(
             shader_sources::IDWT_SUBGROUP_TEX_L1_R8,
@@ -472,10 +610,7 @@ pub(crate) fn idwt_texture_stages(
         )
     };
     let plane_y_ll_source = if texture_wg128 {
-        prepare_texture_shader_wg128(
-            shader_sources::IDWT_PLANE_Y_LL_WG128_R8,
-            shader_f16.then_some(756),
-        )
+        prepare_texture_shader_wg128(shader_sources::IDWT_PLANE_Y_LL_WG128_R8, shader_f16)
     } else {
         prepare_texture_shader(
             shader_sources::IDWT_PLANE_Y_LL_R8,
@@ -484,10 +619,7 @@ pub(crate) fn idwt_texture_stages(
         )
     };
     let plane_y_full_source = if texture_wg128 {
-        prepare_texture_shader_wg128(
-            shader_sources::IDWT_PLANE_Y_FULL_WG128_R8,
-            shader_f16.then_some(1476),
-        )
+        prepare_texture_shader_wg128(shader_sources::IDWT_PLANE_Y_FULL_WG128_R8, shader_f16)
     } else {
         prepare_texture_shader(
             shader_sources::IDWT_PLANE_Y_FULL_R8,
@@ -495,15 +627,21 @@ pub(crate) fn idwt_texture_stages(
             subgroup_quads,
         )
     };
+    let tex_source = (!texture_wg128).then(|| {
+        prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX_R8, None, subgroup_quads)
+    });
     with_error_scope(device, || {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("idwt texture r8"),
-            source: wgpu::ShaderSource::Wgsl(tex_source),
-        });
         let l1_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("idwt texture r8 l1"),
             source: wgpu::ShaderSource::Wgsl(l1_source),
         });
+        let tex_module = tex_source.map(|source| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("idwt texture r8"),
+                source: wgpu::ShaderSource::Wgsl(source),
+            })
+        });
+        let plane_module = tex_module.as_ref().unwrap_or(&l1_module);
         let ll_out = create_stage_with_module(
             device,
             &l1_module,
@@ -520,9 +658,13 @@ pub(crate) fn idwt_texture_stages(
         );
         let plane = create_stage_with_module(
             device,
-            &module,
+            plane_module,
             "idwt texture r8 plane",
-            "main_plane",
+            if texture_wg128 {
+                "main_plane_store"
+            } else {
+                "main_plane"
+            },
             &[
                 uniform_entry(2),
                 plane_entry(3, PLANE_FORMAT),
@@ -561,9 +703,13 @@ pub(crate) fn idwt_texture_stages(
         ];
         let plane_y = create_stage_with_module(
             device,
-            &module,
+            plane_module,
             "idwt texture r8 plane y",
-            "main_plane_y",
+            if texture_wg128 {
+                "main_plane_y_store"
+            } else {
+                "main_plane_y"
+            },
             &plane_y_entries,
         );
         let plane_y_ll = create_stage(
@@ -595,13 +741,8 @@ pub(crate) fn idwt_packed_texture_stages(
     subgroup_quads: bool,
     texture_wg128: bool,
 ) -> Result<PackedTextureStages, GpuError> {
-    let tex_source =
-        prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX, None, subgroup_quads);
     let l1_source = if texture_wg128 {
-        prepare_texture_shader_wg128(
-            shader_sources::IDWT_TEX_L1_WG128,
-            shader_f16.then_some(1476),
-        )
+        prepare_texture_shader_wg128(shader_sources::IDWT_TEX_L1_WG128, shader_f16)
     } else {
         prepare_texture_shader(
             shader_sources::IDWT_SUBGROUP_TEX_L1,
@@ -610,10 +751,7 @@ pub(crate) fn idwt_packed_texture_stages(
         )
     };
     let plane_y_ll_source = if texture_wg128 {
-        prepare_texture_shader_wg128(
-            shader_sources::IDWT_PLANE_Y_LL_WG128,
-            shader_f16.then_some(756),
-        )
+        prepare_texture_shader_wg128(shader_sources::IDWT_PLANE_Y_LL_WG128, shader_f16)
     } else {
         prepare_texture_shader(
             shader_sources::IDWT_PLANE_Y_LL,
@@ -622,10 +760,7 @@ pub(crate) fn idwt_packed_texture_stages(
         )
     };
     let plane_y_full_source = if texture_wg128 {
-        prepare_texture_shader_wg128(
-            shader_sources::IDWT_PLANE_Y_FULL_WG128,
-            shader_f16.then_some(1476),
-        )
+        prepare_texture_shader_wg128(shader_sources::IDWT_PLANE_Y_FULL_WG128, shader_f16)
     } else {
         prepare_texture_shader(
             shader_sources::IDWT_PLANE_Y_FULL,
@@ -633,15 +768,20 @@ pub(crate) fn idwt_packed_texture_stages(
             subgroup_quads,
         )
     };
+    let tex_source = (!texture_wg128)
+        .then(|| prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX, None, subgroup_quads));
     with_error_scope(device, || {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("idwt packed texture"),
-            source: wgpu::ShaderSource::Wgsl(tex_source),
-        });
         let l1_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("idwt packed texture l1"),
             source: wgpu::ShaderSource::Wgsl(l1_source),
         });
+        let tex_module = tex_source.map(|source| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("idwt packed texture"),
+                source: wgpu::ShaderSource::Wgsl(source),
+            })
+        });
+        let plane_module = tex_module.as_ref().unwrap_or(&l1_module);
         let ll_out = create_stage_with_module(
             device,
             &l1_module,
@@ -681,16 +821,24 @@ pub(crate) fn idwt_packed_texture_stages(
         ];
         let plane_packed = create_stage_with_module(
             device,
-            &module,
+            plane_module,
             "idwt packed texture plane",
-            "main_packed",
+            if texture_wg128 {
+                "main_plane"
+            } else {
+                "main_packed"
+            },
             &packed_entries,
         );
         let plane_y = create_stage_with_module(
             device,
-            &module,
+            plane_module,
             "idwt packed texture plane y",
-            "main_packed_y",
+            if texture_wg128 {
+                "main_plane_y"
+            } else {
+                "main_packed_y"
+            },
             &packed_entries,
         );
         let plane_y_ll_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -728,8 +876,7 @@ pub(crate) fn idwt_packed_texture_stages(
 
 /// The coarse-level texture inverse stages (levels >= 2): `f32_out` writes
 /// `rgba32float` lowpass quads (levels 4 and 3), and `f16_out` writes
-/// `rgba16float` lowpass quads (level 2) while keeping all lifting math and
-/// workgroup memory in `f32`.
+/// `rgba16float` lowpass quads (level 2).
 #[derive(Debug)]
 pub(crate) struct CoarseTextureStages {
     pub f32_out: Stage,
@@ -738,10 +885,15 @@ pub(crate) struct CoarseTextureStages {
 
 pub(crate) fn idwt_texture_coarse_stages(
     device: &wgpu::Device,
+    shader_f16: bool,
     subgroup_quads: bool,
+    texture_wg128: bool,
 ) -> Result<CoarseTextureStages, GpuError> {
-    let f32_out_source =
-        prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX_F32, None, subgroup_quads);
+    let f32_out_source: Cow<'static, str> = if texture_wg128 {
+        texture_shader_wg128_coarse(shader_f16).into()
+    } else {
+        prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX_F32, None, subgroup_quads)
+    };
     let f16_out_source = f32_out_source.replacen(
         "texture_storage_2d_array<rgba32float, write>",
         "texture_storage_2d_array<rgba16float, write>",

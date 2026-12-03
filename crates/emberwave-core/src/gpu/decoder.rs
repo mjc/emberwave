@@ -814,7 +814,12 @@ impl Decoder {
                 )?;
                 false
             };
-            let _ = texture_idwt_pipelines.get_texture_coarse(&device, subgroup_quads)?;
+            let _ = texture_idwt_pipelines.get_texture_coarse(
+                &device,
+                native_f16,
+                subgroup_quads,
+                texture_wg128,
+            )?;
             (None, stores)
         } else {
             let stage = context.idwt_planes_pipeline();
@@ -2249,9 +2254,12 @@ impl Decoder {
                 self.subgroup_quads,
                 self.texture_wg128,
             )?;
-            let coarse_stages = self
-                .texture_idwt_pipelines
-                .get_texture_coarse(&self.device, self.subgroup_quads)?;
+            let coarse_stages = self.texture_idwt_pipelines.get_texture_coarse(
+                &self.device,
+                self.native_f16,
+                self.subgroup_quads,
+                self.texture_wg128,
+            )?;
             let yuv420_plane_y = self.assembler.layout().chroma() == ChromaSubsampling::Yuv420;
             let (plane_stage, plane_ll_stage, plane_full_stage) = if yuv420_plane_y {
                 (
@@ -2576,9 +2584,12 @@ impl Decoder {
             self.subgroup_quads,
             self.texture_wg128,
         )?;
-        let coarse_stages = self
-            .texture_idwt_pipelines
-            .get_texture_coarse(&self.device, self.subgroup_quads)?;
+        let coarse_stages = self.texture_idwt_pipelines.get_texture_coarse(
+            &self.device,
+            self.native_f16,
+            self.subgroup_quads,
+            self.texture_wg128,
+        )?;
         let yuv420_plane_y = self.assembler.layout().chroma() == ChromaSubsampling::Yuv420;
         let fill = Arc::new(self.bind_packed_texture(
             &packed_stages,
@@ -3851,22 +3862,16 @@ impl Decoder {
                 if let (Some(fast), Some(ll_only_pipeline)) =
                     (self.fast.as_ref(), plane_y_ll_pipeline)
                 {
-                    let wg_x_fine = if self.texture_wg128 { 1 } else { 2 };
                     if fast.l0_ll_count > 0 {
                         pass.set_pipeline(ll_only_pipeline);
                         pass.set_bind_group(0, bind_group, &[]);
-                        pass.dispatch_workgroups(wg_x_fine, fast.l0_ll_count, 1);
+                        pass.dispatch_workgroups(2, fast.l0_ll_count, 1);
                     }
                     if fast.l0_full_count > 0 {
                         let full_pipeline = plane_y_full_pipeline.unwrap_or(pipeline);
-                        let wg_x_full = if plane_y_full_pipeline.is_some() {
-                            wg_x_fine
-                        } else {
-                            2
-                        };
                         pass.set_pipeline(full_pipeline);
                         pass.set_bind_group(0, bind_group, &[]);
-                        pass.dispatch_workgroups(wg_x_full, fast.l0_full_count, 1);
+                        pass.dispatch_workgroups(2, fast.l0_full_count, 1);
                     }
                     if fast.l0_masked_count > 0 {
                         let masked_bind_group = plane_y_masked_bind_group.unwrap_or(bind_group);
@@ -3883,12 +3888,7 @@ impl Decoder {
                 match self.fast.as_ref() {
                     Some(fast) if fast.counts[index] > 0 => {
                         if self.texture_idwt {
-                            let wg_x = if self.texture_wg128 && decomposition == 1 {
-                                1
-                            } else {
-                                2
-                            };
-                            pass.dispatch_workgroups(wg_x, fast.counts[index], 1);
+                            pass.dispatch_workgroups(2, fast.counts[index], 1);
                         } else {
                             pass.dispatch_workgroups(fast.counts[index], 1, 1);
                         }
@@ -6498,11 +6498,7 @@ mod tests {
                 .each_ref()
                 .map(|t| t.create_view(&Default::default()));
 
-            for (label, pkt, allow_mixed_half_lsb) in [
-                ("full", &full, false),
-                ("low", &low, true),
-                ("ll_only", &ll_only, true),
-            ] {
+            for (label, pkt) in [("full", &full), ("low", &low), ("ll_only", &ll_only)] {
                 d64.clear();
                 d128.clear();
                 d64.push_packet(pkt).expect("wg64 copy push");
@@ -6546,14 +6542,13 @@ mod tests {
                             "{tag} {width}x{height} {chroma:?} {label} {c:?}: {diffs} diffs, max_diff={max_d} > {max_allowed}, first={sample:?}"
                         );
                     };
-                    // When a 64x32 level-1 tile has one LL-only 32x32 half and one
-                    // detail-bearing half (`mode == 2`), wg64 runs the LL-only
-                    // algebra on the zero half while wg128 merges both halves into
-                    // the full lifting path; LLVM FMA contraction between those two
-                    // equivalent expressions can shift half-integer ties by 1 LSB.
-                    let max_allowed = u8::from(allow_mixed_half_lsb);
-                    check(&c128, &c64, max_allowed, "wg128 packed mismatch");
-                    check(&s128, &s64, max_allowed, "wg128 direct store mismatch");
+                    // `wg128` keeps coarse and masked workgroup intermediates in
+                    // packed f16 (3,200 B so 5 workgroups fit in 16 KiB) whereas
+                    // `wg64` stages coarse and masked levels in f32 (6,560 B).
+                    // That rounding stays within 1 LSB of 8-bit, while `wg128`
+                    // direct stores and packed copies must match bit-for-bit.
+                    check(&c128, &c64, 1, "wg128 packed mismatch");
+                    check(&s128, &s64, 1, "wg128 direct store mismatch");
                     check(&s128, &c128, 0, "wg128 store vs copy mismatch");
                 }
             }

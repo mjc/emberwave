@@ -664,10 +664,12 @@ impl TextureIdwtPipelines {
     pub(crate) fn get_texture_coarse(
         &self,
         device: &wgpu::Device,
+        shader_f16: bool,
         subgroup_quads: bool,
+        texture_wg128: bool,
     ) -> Result<Arc<CoarseTextureStages>, GpuError> {
         cached(&self.texture_coarse, || {
-            idwt_texture_coarse_stages(device, subgroup_quads)
+            idwt_texture_coarse_stages(device, shader_f16, subgroup_quads, texture_wg128)
         })
     }
 }

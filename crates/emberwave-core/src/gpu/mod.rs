@@ -197,11 +197,17 @@ pub mod shader_sources {
         super::pipelines::texture_shader_with_native_f16(source, count)
     }
 
-    /// Rewrites a merged 128-thread fine-level texture inverse shader to store
-    /// workgroup pairs as native `vec2<f16>` with `enable f16;`.
+    /// Rewrites a 32x32 128-thread texture inverse shader to store workgroup
+    /// pairs as native `vec2<f16>` with `enable f16;`.
     #[doc(hidden)]
-    pub fn texture_shader_wg128_with_native_f16(source: &str, count: usize) -> String {
-        super::pipelines::texture_shader_wg128_with_native_f16(source, count)
+    pub fn texture_shader_wg128_with_native_f16(source: &str) -> String {
+        super::pipelines::texture_shader_wg128_with_native_f16(source)
+    }
+
+    /// Derives the coarse-level (`>= 2`) 32x32 128-thread texture inverse shader.
+    #[doc(hidden)]
+    pub fn texture_shader_wg128_coarse(shader_f16: bool) -> String {
+        super::pipelines::texture_shader_wg128_coarse(shader_f16)
     }
 
     /// Rewrites a texture inverse shader to drop `subgroupShuffleXor` and write

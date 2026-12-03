@@ -21,9 +21,6 @@ use super::GpuError;
 pub(crate) const MAX_BANDS: usize =
     NUM_COMPONENTS * (BANDS_PER_LEVEL + (DECOMPOSITION_LEVELS - 1) * (BANDS_PER_LEVEL - 1));
 
-/// Invocations per workgroup of `yuv2rgb.wgsl`.
-const YUV_GROUP_SIZE: u64 = 256;
-
 /// Largest workgroup grid dimension that every backend supports.
 pub(crate) const MAX_GRID_DIMENSION: u32 = 65_535;
 
@@ -1159,10 +1156,9 @@ impl YuvParams {
         params
     }
 
-    /// Workgroup grid: one invocation per pixel.
+    /// Workgroup grid: each 16x8 workgroup converts a 64x8 tile (4 pixels per invocation).
     pub(crate) fn grid(&self) -> (u32, u32) {
-        let pixels = u64::from(self.width) * u64::from(self.height);
-        grid_for(pixels.div_ceil(YUV_GROUP_SIZE))
+        (self.width.div_ceil(64), self.height.div_ceil(8))
     }
 }
 
@@ -1576,17 +1572,18 @@ mod tests {
         assert_eq!(p.coefficients, ColorMatrix::Bt2020.coefficients());
         assert_eq!(p.scale[0], 1.0 / 255.0);
 
-        // 24000 pixels is 94 workgroups of 256.
-        assert_eq!(p.grid(), (94, 1));
-        assert_eq!(p.grid_width, 94);
+        // 200x120 in 64x8 workgroup tiles (16x8 invocations x 4 pixels each).
+        assert_eq!(p.grid(), (4, 15));
+        assert_eq!(p.grid_width, 4);
 
-        // A picture of more than 65535 workgroups wraps into the second dimension.
+        // 8192x4320 fits directly in a 2D 64x8 tile grid.
         let big = FrameLayout::new(8192, 4320, ChromaSubsampling::Yuv420).unwrap();
         let big_buffers = BufferLayout::new(&big).unwrap();
         let p = YuvParams::new(&big, &big_buffers, &ColorParams::default());
-        assert_eq!(p.grid(), (65_535, 3));
-        assert_eq!(p.grid_width, 65_535);
-        assert!(u64::from(p.grid().0) * u64::from(p.grid().1) * 256 >= 8192 * 4320);
+        assert_eq!(p.grid(), (128, 540));
+        assert_eq!(p.grid_width, 128);
+        assert!(u64::from(p.grid().0) * 64 >= 8192);
+        assert!(u64::from(p.grid().1) * 8 >= 4320);
 
         let planar = FrameLayout::new(131, 67, ChromaSubsampling::Yuv444).unwrap();
         let planar_buffers = BufferLayout::new(&planar).unwrap();
