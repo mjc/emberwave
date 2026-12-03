@@ -122,6 +122,7 @@ pub(crate) fn idwt_planes_stage(device: &wgpu::Device, shader_f16: bool) -> Opti
 /// The fast-path dequantisation, main and clear, sharing one bind group layout.
 /// Compiled when a decoder can run the fast 16-bit inverse, not with the
 /// portable pipelines: `pack2x16float` is not in the portable set.
+#[derive(Debug)]
 pub(crate) struct QuadStages {
     pub main: Stage,
     pub clear: Stage,
@@ -1260,27 +1261,30 @@ impl DrawPipeline {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("draw"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
+            let pipeline = create_render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("draw"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(format.into())],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
                 },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(format.into())],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
+            );
             Self {
                 pipeline,
                 layout,
@@ -1288,6 +1292,34 @@ impl DrawPipeline {
             }
         })
     }
+}
+
+/// Serialises DX12 shader compilation across threads on Windows: `wgpu-hal`
+/// shares one `IDxcCompiler3` COM instance per device without a lock, so
+/// concurrent pipeline builds on DX12 race and fault (`STATUS_ACCESS_VIOLATION`).
+#[cfg(target_os = "windows")]
+static PIPELINE_COMPILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn create_compute_pipeline(
+    device: &wgpu::Device,
+    descriptor: &wgpu::ComputePipelineDescriptor<'_>,
+) -> wgpu::ComputePipeline {
+    #[cfg(target_os = "windows")]
+    let _guard = PIPELINE_COMPILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    device.create_compute_pipeline(descriptor)
+}
+
+fn create_render_pipeline(
+    device: &wgpu::Device,
+    descriptor: &wgpu::RenderPipelineDescriptor<'_>,
+) -> wgpu::RenderPipeline {
+    #[cfg(target_os = "windows")]
+    let _guard = PIPELINE_COMPILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    device.create_render_pipeline(descriptor)
 }
 
 /// One entry point of a pre-compiled `module` with its own bind group layout.
@@ -1307,17 +1339,20 @@ fn create_stage_with_module(
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&pipeline_layout),
-        module,
-        entry_point: Some(entry_point),
-        compilation_options: wgpu::PipelineCompilationOptions {
-            zero_initialize_workgroup_memory: false,
-            ..Default::default()
+    let pipeline = create_compute_pipeline(
+        device,
+        &wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            module,
+            entry_point: Some(entry_point),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
         },
-        cache: None,
-    });
+    );
     Stage { pipeline, layout }
 }
 
@@ -1362,22 +1397,25 @@ fn create_stages<const N: usize>(
         } else {
             format!("{label} {entry_point}")
         };
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(&name),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some(entry_point),
-            // The shaders write every workgroup variable before they read it,
-            // so the zeroing WebGPU requires is wasted work. naga does it with
-            // one invocation per workgroup, which made the inverse transform
-            // take 0.64 instead of 0.38 ms at 4K (ARCHITECTURE.md, decision
-            // D25). Browsers zero the memory regardless.
-            compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: false,
-                ..Default::default()
+        let pipeline = create_compute_pipeline(
+            device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some(&name),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry_point),
+                // The shaders write every workgroup variable before they read it,
+                // so the zeroing WebGPU requires is wasted work. naga does it with
+                // one invocation per workgroup, which made the inverse transform
+                // take 0.64 instead of 0.38 ms at 4K (ARCHITECTURE.md, decision
+                // D25). Browsers zero the memory regardless.
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
+                cache: None,
             },
-            cache: None,
-        });
+        );
         Stage {
             pipeline,
             layout: layout.clone(),

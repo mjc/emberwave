@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::GpuError;
 use super::decoder::PLANE_FORMAT;
 use super::pipelines::{
-    CoarseTextureStages, EncoderPipelines, PackedTextureStages, Pipelines, RgbStages, Stage,
-    TextureStages, conceal_quads_tex_stage, conceal_stage, idwt_packed_texture_stages,
-    idwt_planes_stage, idwt_texture_coarse_stages, idwt_texture_stages, with_error_scope,
+    CoarseTextureStages, EncoderPipelines, PackedTextureStages, Pipelines, QuadStages, RgbStages,
+    Stage, TextureStages, conceal_quads_tex_stage, conceal_stage, dequant_quads_tex_stages,
+    idwt_packed_texture_stages, idwt_planes_stage, idwt_texture_coarse_stages, idwt_texture_stages,
+    with_error_scope,
 };
 use super::resources::CachedUmaAllocator;
 
@@ -628,12 +629,23 @@ impl GpuContext {
 /// decoders and built on first use.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TextureIdwtPipelines {
+    quad_dequant: Arc<Mutex<Option<Arc<QuadStages>>>>,
     r8_texture: Arc<Mutex<Option<Arc<TextureStages>>>>,
     packed_texture: Arc<Mutex<Option<Arc<PackedTextureStages>>>>,
     texture_coarse: Arc<Mutex<Option<Arc<CoarseTextureStages>>>>,
 }
 
 impl TextureIdwtPipelines {
+    /// The quad-atlas dequantisation pipelines (`clear_blocks` and `main`).
+    pub(crate) fn get_quad_dequant(
+        &self,
+        device: &wgpu::Device,
+        subgroup_quads: bool,
+    ) -> Result<Arc<QuadStages>, GpuError> {
+        cached(&self.quad_dequant, || {
+            dequant_quads_tex_stages(device, subgroup_quads)
+        })
+    }
     /// The texture-schedule pipelines storing 8-bit samples directly into
     /// `r8unorm` plane textures.
     pub(crate) fn get_r8_texture(

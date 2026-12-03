@@ -32,7 +32,7 @@ use super::layout::{
 };
 use super::pipelines::{
     CoarseTextureStages, DrawPipeline, PackedTextureStages, Pipelines, QuadStages, ScopedError,
-    Stage, dequant_quads_tex_stages, with_error_scope, with_error_scope_kind,
+    Stage, with_error_scope, with_error_scope_kind,
 };
 use super::resources::{
     ConcealTarget, DecoderUploads, DequantTarget, FrameUpload, PreparedUpload, QuadBind,
@@ -628,7 +628,7 @@ pub struct Decoder {
     /// storage textures via its active inverse path.
     stores_planes: bool,
     /// Fast 16-bit dequantisation. `None` when this decoder has no fast path.
-    quad_dequant: Option<QuadStages>,
+    quad_dequant: Option<Arc<QuadStages>>,
 
     dequant_params: wgpu::Buffer,
     dequant_grid: (u32, u32),
@@ -792,10 +792,10 @@ impl Decoder {
         // during a turn and submitted at once, so that a decoder not yet
         // used holds none of its command buffers (decision D60).
         let turn = take_turn(context.turns.as_deref(), &device, &queue);
-        let quad_dequant = fast_tiles
-            .then(|| dequant_quads_tex_stages(&device, subgroup_quads))
-            .transpose()?;
         let texture_idwt_pipelines = context.texture_idwt_pipelines();
+        let quad_dequant = fast_tiles
+            .then(|| texture_idwt_pipelines.get_quad_dequant(&device, subgroup_quads))
+            .transpose()?;
         let (idwt_planes, stores_planes) = if texture_idwt {
             let stores = if context.stores_planes() {
                 let _ = texture_idwt_pipelines.get_r8_texture(
@@ -1525,7 +1525,7 @@ impl Decoder {
             pyramid: &self.pyramid,
             params: &self.dequant_params,
             dirty_ballots: &self.dirty_ballots,
-            quad: quad_bind(self.quad_dequant.as_ref(), self.fast.as_ref()),
+            quad: quad_bind(self.quad_dequant.as_deref(), self.fast.as_ref()),
         };
         let Some(idx) = self.uploads.acquire_ready_cached_slot(
             &self.device,
@@ -4269,7 +4269,7 @@ impl Decoder {
                 pyramid: &self.pyramid,
                 params: &self.dequant_params,
                 dirty_ballots: &self.dirty_ballots,
-                quad: quad_bind(self.quad_dequant.as_ref(), self.fast.as_ref()),
+                quad: quad_bind(self.quad_dequant.as_deref(), self.fast.as_ref()),
             },
             needed_words,
             MIN_PAYLOAD_WORDS,
@@ -4329,7 +4329,7 @@ impl Decoder {
             pyramid: &self.pyramid,
             params: &self.dequant_params,
             dirty_ballots: &self.dirty_ballots,
-            quad: quad_bind(self.quad_dequant.as_ref(), self.fast.as_ref()),
+            quad: quad_bind(self.quad_dequant.as_deref(), self.fast.as_ref()),
         };
         if let Some(slot_idx) = self.uploads.prepare_uma_mapped_slot(
             &self.device,
@@ -4373,7 +4373,7 @@ impl Decoder {
             pyramid: &self.pyramid,
             params: &self.dequant_params,
             dirty_ballots: &self.dirty_ballots,
-            quad: quad_bind(self.quad_dequant.as_ref(), self.fast.as_ref()),
+            quad: quad_bind(self.quad_dequant.as_deref(), self.fast.as_ref()),
         };
         let prepared = self.uploads.write_staging_mapped(
             &self.device,
@@ -4420,7 +4420,7 @@ impl Decoder {
             pyramid: &self.pyramid,
             params: &self.dequant_params,
             dirty_ballots: &self.dirty_ballots,
-            quad: quad_bind(self.quad_dequant.as_ref(), self.fast.as_ref()),
+            quad: quad_bind(self.quad_dequant.as_deref(), self.fast.as_ref()),
         };
         let Some(slot_idx) = self.uploads.prepare_uma_record_slot(
             &self.device,
@@ -4773,14 +4773,17 @@ mod tests {
             label: Some(fn_name),
             source: wgpu::ShaderSource::Wgsl(shader.into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(fn_name),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = super::super::pipelines::create_compute_pipeline(
+            device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some(fn_name),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         let bytes = (values.len() * 4) as u64;
         let data = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("values"),
@@ -5388,7 +5391,7 @@ mod tests {
                 pyramid: &decoder.pyramid,
                 params: &decoder.dequant_params,
                 dirty_ballots: &decoder.dirty_ballots,
-                quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+                quad: quad_bind(decoder.quad_dequant.as_deref(), decoder.fast.as_ref()),
             },
             table_cap,
             base_work_cap,
@@ -5406,7 +5409,7 @@ mod tests {
                     pyramid: &decoder.pyramid,
                     params: &decoder.dequant_params,
                     dirty_ballots: &decoder.dirty_ballots,
-                    quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+                    quad: quad_bind(decoder.quad_dequant.as_deref(), decoder.fast.as_ref()),
                 },
                 needed_words,
                 MIN_PAYLOAD_WORDS,
@@ -5615,7 +5618,7 @@ mod tests {
             pyramid: &decoder.pyramid,
             params: &decoder.dequant_params,
             dirty_ballots: &decoder.dirty_ballots,
-            quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+            quad: quad_bind(decoder.quad_dequant.as_deref(), decoder.fast.as_ref()),
         };
         let uploads = super::super::resources::DecoderUploads::new(
             &decoder.device,
@@ -5639,7 +5642,7 @@ mod tests {
                 pyramid: &decoder.pyramid,
                 params: &decoder.dequant_params,
                 dirty_ballots: &decoder.dirty_ballots,
-                quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+                quad: quad_bind(decoder.quad_dequant.as_deref(), decoder.fast.as_ref()),
             };
             let idx = decoder
                 .uploads
@@ -5889,7 +5892,7 @@ mod tests {
             pyramid: &decoder.pyramid,
             params: &decoder.dequant_params,
             dirty_ballots: &decoder.dirty_ballots,
-            quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+            quad: quad_bind(decoder.quad_dequant.as_deref(), decoder.fast.as_ref()),
         };
         let uploads = super::super::resources::DecoderUploads::new(
             &decoder.device,
@@ -5922,7 +5925,7 @@ mod tests {
                 pyramid: &decoder.pyramid,
                 params: &decoder.dequant_params,
                 dirty_ballots: &decoder.dirty_ballots,
-                quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+                quad: quad_bind(decoder.quad_dequant.as_deref(), decoder.fast.as_ref()),
             };
             let idx = decoder
                 .uploads
@@ -6157,7 +6160,7 @@ mod tests {
                 pyramid: &decoder.pyramid,
                 params: &decoder.dequant_params,
                 dirty_ballots: &decoder.dirty_ballots,
-                quad: quad_bind(decoder.quad_dequant.as_ref(), decoder.fast.as_ref()),
+                quad: quad_bind(decoder.quad_dequant.as_deref(), decoder.fast.as_ref()),
             };
             let uploads = super::super::resources::DecoderUploads::new(
                 &decoder.device,
