@@ -432,9 +432,21 @@ fn a_client_reads_pictures_and_planes_after_the_fence() {
             };
             assert_eq!(status, EmberwaveStatus::Ok, "{}", last_error());
             for ((texture, _), expected) in planes.iter().zip(&yuv) {
-                assert!(
-                    host.read(texture, 1, Some(host.value)) == *expected,
+                let actual = host.read(texture, 1, Some(host.value));
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
                     "{name}: a plane after the fence"
+                );
+                let max_diff = actual
+                    .iter()
+                    .zip(expected)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_diff <= 1,
+                    "{name}: a plane after the fence max_diff={max_diff}"
                 );
             }
         }

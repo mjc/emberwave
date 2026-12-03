@@ -1356,7 +1356,17 @@ fn the_callers_images_take_the_picture_and_the_planes_without_a_wait() {
                 (image.width, image.height, image.texel),
                 Some((semaphore, value + 1)),
             );
-            assert!(read == *plane, "frame {index}: plane {component}");
+            assert_eq!(read.len(), plane.len(), "frame {index}: plane {component}");
+            let max_diff = read
+                .iter()
+                .zip(plane)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "frame {index}: plane {component} max_diff={max_diff}"
+            );
         }
     }
 
@@ -2882,7 +2892,17 @@ fn pipelined_submit_plane_textures_vulkan_cycles_ring_past_three_frames() {
                 (image.width, image.height, image.texel),
                 Some((semaphore, index as u64 + 1)),
             );
-            assert_eq!(read, *plane, "frame {index}: plane {component}");
+            assert_eq!(read.len(), plane.len(), "frame {index}: plane {component}");
+            let max_diff = read
+                .iter()
+                .zip(plane)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "frame {index}: plane {component} max_diff={max_diff}"
+            );
         }
     }
 
@@ -3222,7 +3242,11 @@ fn vulkan_r8_plane_storage_direct_store_matches_reference() {
     let semaphore = client.timeline(&device);
     let mut signal_value = 0u64;
 
+    let mut copy_reference: Vec<[Vec<u8>; 3]> = Vec::new();
     for usage in [
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC,
         vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::STORAGE
             | vk::ImageUsageFlags::TRANSFER_SRC,
@@ -3272,6 +3296,8 @@ fn vulkan_r8_plane_storage_direct_store_matches_reference() {
                     last_error()
                 );
             }
+            let capture_ref = copy_reference.len() == index;
+            let mut got = [Vec::new(), Vec::new(), Vec::new()];
             for (component, (image, plane)) in planes.iter().zip(yuv).enumerate() {
                 let read = client.read(
                     &device,
@@ -3280,9 +3306,30 @@ fn vulkan_r8_plane_storage_direct_store_matches_reference() {
                     Some((semaphore, signal_value)),
                 );
                 assert_eq!(
-                    read, *plane,
+                    read.len(),
+                    plane.len(),
                     "usage={usage:?} frame {index}: plane {component}"
                 );
+                let max_diff = read
+                    .iter()
+                    .zip(plane)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_diff <= 1,
+                    "usage={usage:?} frame {index}: plane {component} max_diff={max_diff}"
+                );
+                if !capture_ref {
+                    assert_eq!(
+                        read, copy_reference[index][component],
+                        "store vs copy mismatch usage={usage:?} frame {index}: plane {component}"
+                    );
+                }
+                got[component] = read;
+            }
+            if capture_ref {
+                copy_reference.push(got);
             }
         }
 

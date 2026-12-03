@@ -129,13 +129,16 @@ pub(crate) struct QuadStages {
 
 /// Fast dequantisation that writes the coefficient atlas. The quad
 /// buffers stay in the layout because the shared shader still declares them.
-pub(crate) fn dequant_quads_tex_stages(device: &wgpu::Device) -> Result<QuadStages, GpuError> {
-    dequant_quad_stages(
-        device,
-        "dequant quads tex",
-        shader_sources::DEQUANT_QUADS_TEX,
-        true,
-    )
+pub(crate) fn dequant_quads_tex_stages(
+    device: &wgpu::Device,
+    subgroup_quads: bool,
+) -> Result<QuadStages, GpuError> {
+    let source = if subgroup_quads {
+        shader_sources::DEQUANT_QUADS_TEX
+    } else {
+        shader_sources::DEQUANT_QUADS_TEX_PORTABLE
+    };
+    dequant_quad_stages(device, "dequant quads tex", source, true)
 }
 
 fn dequant_quad_stages(
@@ -217,31 +220,212 @@ pub(crate) fn texture_shader_with_native_f16(source: &str, count: usize) -> Stri
     rewritten
 }
 
+/// Rewrites a texture iDWT shader to drop the 4x4 `subgroupShuffleXor` output
+/// transpose and store each thread's four contiguous horizontal 2x2 quads
+/// directly. Produces bit-for-bit identical output without requiring
+/// `wgpu::Features::SUBGROUP`.
+pub(crate) fn texture_shader_without_subgroups(source: &str) -> String {
+    const SUBGROUP_BLOCK: &str = concat!(
+        "    let b0 = (c & 1u) != 0u;\n",
+        "    let b1 = (c & 2u) != 0u;\n",
+        "    {\n",
+        "        let s0 = subgroupShuffleXor(select(q1, q0, b0), 1u);\n",
+        "        let s1 = subgroupShuffleXor(select(q3, q2, b0), 1u);\n",
+        "        if (b0) {\n",
+        "            q0 = s0;\n",
+        "            q2 = s1;\n",
+        "        } else {\n",
+        "            q1 = s0;\n",
+        "            q3 = s1;\n",
+        "        }\n",
+        "    }\n",
+        "    {\n",
+        "        let t0 = subgroupShuffleXor(select(q2, q0, b1), 2u);\n",
+        "        let t1 = subgroupShuffleXor(select(q3, q1, b1), 2u);\n",
+        "        if (b1) {\n",
+        "            q0 = t0;\n",
+        "            q1 = t1;\n",
+        "        } else {\n",
+        "            q2 = t0;\n",
+        "            q3 = t1;\n",
+        "        }\n",
+        "    }\n",
+    );
+
+    let stripped = source.replacen(SUBGROUP_BLOCK, "", 1);
+    debug_assert_ne!(
+        stripped, source,
+        "missing subgroupShuffleXor transpose block"
+    );
+
+    const LL_OUT_F32_FROM: &str = concat!(
+        "    let qx = (tile_x >> 1u) + c;\n",
+        "    let qy = (tile_y >> 1u) + row;\n",
+        "    let qw = params.image_width >> 1u;\n",
+        "    let qh = params.image_height >> 1u;\n",
+        "    if (qy < qh) {\n",
+        "        if (qx + 0u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 0u, qy), i32(z), q0);\n",
+        "        }\n",
+        "        if (qx + 4u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 4u, qy), i32(z), q1);\n",
+        "        }\n",
+        "        if (qx + 8u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 8u, qy), i32(z), q2);\n",
+        "        }\n",
+        "        if (qx + 12u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 12u, qy), i32(z), q3);\n",
+        "        }\n",
+        "    }",
+    );
+    const LL_OUT_F32_TO: &str = concat!(
+        "    let qx = (tile_x >> 1u) + 4u * c;\n",
+        "    let qy = (tile_y >> 1u) + row;\n",
+        "    let qw = params.image_width >> 1u;\n",
+        "    let qh = params.image_height >> 1u;\n",
+        "    if (qy < qh) {\n",
+        "        if (qx + 0u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 0u, qy), i32(z), q0);\n",
+        "        }\n",
+        "        if (qx + 1u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 1u, qy), i32(z), q1);\n",
+        "        }\n",
+        "        if (qx + 2u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 2u, qy), i32(z), q2);\n",
+        "        }\n",
+        "        if (qx + 3u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 3u, qy), i32(z), q3);\n",
+        "        }\n",
+        "    }",
+    );
+
+    const LL_OUT_QUADS_FROM: &str = concat!(
+        "    let qx = (u32(tile_x) >> 1u) + c;\n",
+        "    let qy = (u32(tile_y) >> 1u) + row;\n",
+        "    let qw = params.image_width >> 1u;\n",
+        "    let qh = params.image_height >> 1u;\n",
+        "    if (qy < qh) {\n",
+        "        if (qx + 0u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 0u, qy), i32(z), quads[0]);\n",
+        "        }\n",
+        "        if (qx + 4u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 4u, qy), i32(z), quads[1]);\n",
+        "        }\n",
+        "        if (qx + 8u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 8u, qy), i32(z), quads[2]);\n",
+        "        }\n",
+        "        if (qx + 12u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 12u, qy), i32(z), quads[3]);\n",
+        "        }\n",
+        "    }",
+    );
+    const LL_OUT_QUADS_TO: &str = concat!(
+        "    let qx = (u32(tile_x) >> 1u) + 4u * c;\n",
+        "    let qy = (u32(tile_y) >> 1u) + row;\n",
+        "    let qw = params.image_width >> 1u;\n",
+        "    let qh = params.image_height >> 1u;\n",
+        "    if (qy < qh) {\n",
+        "        if (qx + 0u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 0u, qy), i32(z), quads[0]);\n",
+        "        }\n",
+        "        if (qx + 1u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 1u, qy), i32(z), quads[1]);\n",
+        "        }\n",
+        "        if (qx + 2u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 2u, qy), i32(z), quads[2]);\n",
+        "        }\n",
+        "        if (qx + 3u < qw) {\n",
+        "            textureStore(ll_out, vec2<u32>(qx + 3u, qy), i32(z), quads[3]);\n",
+        "        }\n",
+        "    }",
+    );
+
+    let rewritten = stripped
+        .replace(LL_OUT_F32_FROM, LL_OUT_F32_TO)
+        .replace(LL_OUT_QUADS_FROM, LL_OUT_QUADS_TO)
+        .replace(
+            "let base_x = u32(tile_x) + 2u * c;",
+            "let base_x = u32(tile_x) + 8u * c;",
+        )
+        .replace(
+            "store_plane_quad(z, base_x + 8u * s,",
+            "store_plane_quad(z, base_x + 2u * s,",
+        )
+        .replace(
+            "store_plane_quad_y_full(base_x + 8u,",
+            "store_plane_quad_y_full(base_x + 2u,",
+        )
+        .replace(
+            "store_plane_quad_y_full(base_x + 16u,",
+            "store_plane_quad_y_full(base_x + 4u,",
+        )
+        .replace(
+            "store_plane_quad_y_full(base_x + 24u,",
+            "store_plane_quad_y_full(base_x + 6u,",
+        )
+        .replace(
+            "store_plane_quad_y_edge(base_x + 8u,",
+            "store_plane_quad_y_edge(base_x + 2u,",
+        )
+        .replace(
+            "store_plane_quad_y_edge(base_x + 16u,",
+            "store_plane_quad_y_edge(base_x + 4u,",
+        )
+        .replace(
+            "store_plane_quad_y_edge(base_x + 24u,",
+            "store_plane_quad_y_edge(base_x + 6u,",
+        );
+    debug_assert!(
+        !rewritten
+            .lines()
+            .any(|line| line.split("//").next().unwrap_or("").contains("subgroup")),
+        "portable texture shader still contains subgroup token"
+    );
+    rewritten
+}
+
+fn prepare_texture_shader(
+    source: &'static str,
+    f16_count: Option<usize>,
+    subgroup_quads: bool,
+) -> Cow<'static, str> {
+    let with_f16: Cow<'static, str> = match f16_count {
+        Some(count) => texture_shader_with_native_f16(source, count).into(),
+        None => source.into(),
+    };
+    if subgroup_quads {
+        with_f16
+    } else {
+        texture_shader_without_subgroups(&with_f16).into()
+    }
+}
+
 pub(crate) fn idwt_texture_stages(
     device: &wgpu::Device,
     shader_f16: bool,
+    subgroup_quads: bool,
 ) -> Result<TextureStages, GpuError> {
-    let (l1_source, plane_y_ll_source, plane_y_full_source): (
-        Cow<'static, str>,
-        Cow<'static, str>,
-        Cow<'static, str>,
-    ) = if shader_f16 {
-        (
-            texture_shader_with_native_f16(shader_sources::IDWT_SUBGROUP_TEX_L1_R8, 820).into(),
-            texture_shader_with_native_f16(shader_sources::IDWT_PLANE_Y_LL_R8, 420).into(),
-            texture_shader_with_native_f16(shader_sources::IDWT_PLANE_Y_FULL_R8, 820).into(),
-        )
-    } else {
-        (
-            shader_sources::IDWT_SUBGROUP_TEX_L1_R8.into(),
-            shader_sources::IDWT_PLANE_Y_LL_R8.into(),
-            shader_sources::IDWT_PLANE_Y_FULL_R8.into(),
-        )
-    };
+    let tex_source =
+        prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX_R8, None, subgroup_quads);
+    let l1_source = prepare_texture_shader(
+        shader_sources::IDWT_SUBGROUP_TEX_L1_R8,
+        shader_f16.then_some(820),
+        subgroup_quads,
+    );
+    let plane_y_ll_source = prepare_texture_shader(
+        shader_sources::IDWT_PLANE_Y_LL_R8,
+        shader_f16.then_some(420),
+        subgroup_quads,
+    );
+    let plane_y_full_source = prepare_texture_shader(
+        shader_sources::IDWT_PLANE_Y_FULL_R8,
+        shader_f16.then_some(820),
+        subgroup_quads,
+    );
     with_error_scope(device, || {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("idwt texture r8"),
-            source: wgpu::ShaderSource::Wgsl(shader_sources::IDWT_SUBGROUP_TEX_R8.into()),
+            source: wgpu::ShaderSource::Wgsl(tex_source),
         });
         let l1_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("idwt texture r8 l1"),
@@ -335,28 +519,29 @@ pub(crate) fn idwt_texture_stages(
 pub(crate) fn idwt_packed_texture_stages(
     device: &wgpu::Device,
     shader_f16: bool,
+    subgroup_quads: bool,
 ) -> Result<PackedTextureStages, GpuError> {
-    let (l1_source, plane_y_ll_source, plane_y_full_source): (
-        Cow<'static, str>,
-        Cow<'static, str>,
-        Cow<'static, str>,
-    ) = if shader_f16 {
-        (
-            texture_shader_with_native_f16(shader_sources::IDWT_SUBGROUP_TEX_L1, 820).into(),
-            texture_shader_with_native_f16(shader_sources::IDWT_PLANE_Y_LL, 420).into(),
-            texture_shader_with_native_f16(shader_sources::IDWT_PLANE_Y_FULL, 820).into(),
-        )
-    } else {
-        (
-            shader_sources::IDWT_SUBGROUP_TEX_L1.into(),
-            shader_sources::IDWT_PLANE_Y_LL.into(),
-            shader_sources::IDWT_PLANE_Y_FULL.into(),
-        )
-    };
+    let tex_source =
+        prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX, None, subgroup_quads);
+    let l1_source = prepare_texture_shader(
+        shader_sources::IDWT_SUBGROUP_TEX_L1,
+        shader_f16.then_some(820),
+        subgroup_quads,
+    );
+    let plane_y_ll_source = prepare_texture_shader(
+        shader_sources::IDWT_PLANE_Y_LL,
+        shader_f16.then_some(420),
+        subgroup_quads,
+    );
+    let plane_y_full_source = prepare_texture_shader(
+        shader_sources::IDWT_PLANE_Y_FULL,
+        shader_f16.then_some(820),
+        subgroup_quads,
+    );
     with_error_scope(device, || {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("idwt packed texture"),
-            source: wgpu::ShaderSource::Wgsl(shader_sources::IDWT_SUBGROUP_TEX.into()),
+            source: wgpu::ShaderSource::Wgsl(tex_source),
         });
         let l1_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("idwt packed texture l1"),
@@ -458,18 +643,21 @@ pub(crate) struct CoarseTextureStages {
 
 pub(crate) fn idwt_texture_coarse_stages(
     device: &wgpu::Device,
+    subgroup_quads: bool,
 ) -> Result<CoarseTextureStages, GpuError> {
-    let f16_out_source = shader_sources::IDWT_SUBGROUP_TEX_F32.replacen(
+    let f32_out_source =
+        prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX_F32, None, subgroup_quads);
+    let f16_out_source = f32_out_source.replacen(
         "texture_storage_2d_array<rgba32float, write>",
         "texture_storage_2d_array<rgba16float, write>",
         1,
     );
-    debug_assert_ne!(f16_out_source, shader_sources::IDWT_SUBGROUP_TEX_F32);
+    debug_assert_ne!(f16_out_source, f32_out_source.as_ref());
     with_error_scope(device, || CoarseTextureStages {
         f32_out: create_stage(
             device,
             "idwt texture f32",
-            shader_sources::IDWT_SUBGROUP_TEX_F32,
+            &f32_out_source,
             &[
                 uniform_entry(2),
                 storage_entry(9, true),

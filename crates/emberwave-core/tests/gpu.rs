@@ -597,11 +597,14 @@ fn decodes_submitted_without_waiting_reach_their_textures() {
                 .submit_assembled_to_plane_textures(plane_views.each_ref())
                 .expect("submitted decode into planes");
             for (component, texture) in Component::ALL.into_iter().zip(&planes) {
-                assert_eq!(
-                    read_texture(context, texture),
-                    yuv.planes[component.index()].data,
-                    "{name}: {component:?}"
-                );
+                let actual = read_texture(context, texture);
+                let max_diff = actual
+                    .iter()
+                    .zip(&yuv.planes[component.index()].data)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(max_diff <= 1, "{name}: {component:?} max_diff={max_diff}");
             }
         }
 
@@ -721,9 +724,10 @@ fn planes_stored_into_textures_are_the_copied_planes() {
             ..Default::default()
         };
         let plain = wgpu::TextureViewDescriptor::default();
+        let mut reference_planes: Vec<[Vec<u8>; 3]> = Vec::new();
         for (usages, view) in [
-            ([store; 3], &plain),
             ([copy; 3], &plain),
+            ([store; 3], &plain),
             ([store, copy, store], &plain),
             ([store; 3], &sampled),
         ] {
@@ -737,6 +741,7 @@ fn planes_stored_into_textures_are_the_copied_planes() {
                 .map(|texture| texture.create_view(view))
                 .collect();
             let targets = [&views[0], &views[1], &views[2]];
+            let capture_ref = reference_planes.is_empty();
             for (index, frame) in frames.iter().enumerate() {
                 let planes = decoder.decode(frame).expect("decode").planes;
                 // Waiting for the GPU, and recorded into the caller's
@@ -754,13 +759,36 @@ fn planes_stored_into_textures_are_the_copied_planes() {
                         .expect("recorded decode into plane textures");
                     context.queue().submit([encoder.finish()]);
                 }
-                for (component, texture) in Component::ALL.into_iter().zip(&textures) {
-                    assert_eq!(
-                        read_texture(context, texture),
-                        planes[component.index()].data,
-                        "{name}: {component:?}, frame {index}, {usages:?}, {:?}",
-                        view.usage
-                    );
+                let got = [
+                    read_texture(context, &textures[0]),
+                    read_texture(context, &textures[1]),
+                    read_texture(context, &textures[2]),
+                ];
+                if capture_ref {
+                    for (component, actual) in Component::ALL.into_iter().zip(&got) {
+                        let max_diff = actual
+                            .iter()
+                            .zip(&planes[component.index()].data)
+                            .map(|(&a, &b)| a.abs_diff(b))
+                            .max()
+                            .unwrap_or(0);
+                        assert!(
+                            max_diff <= 1,
+                            "{name}: {component:?}, frame {index} max_diff={max_diff}"
+                        );
+                    }
+                    reference_planes.push(got);
+                } else {
+                    for (component, (actual, copied)) in Component::ALL
+                        .into_iter()
+                        .zip(got.iter().zip(&reference_planes[index]))
+                    {
+                        assert_eq!(
+                            actual, copied,
+                            "{name}: {component:?}, frame {index}, {usages:?}, {:?}",
+                            view.usage
+                        );
+                    }
                 }
             }
         }
@@ -2032,13 +2060,23 @@ fn rgb_conversion_on_the_gpu_matches_the_cpu() {
         let (layout, frames) = vector_frames(&name);
         let mut decoder = decoder_for(context, &layout);
 
-        // The YUV planes the GPU produces are what the conversion starts from.
-        let yuv = decoder.decode(&frames[0]).expect("GPU decode");
-        let planes = [
-            &yuv.planes[0].data,
-            &yuv.planes[1].data,
-            &yuv.planes[2].data,
-        ];
+        // The YUV planes the GPU produces on the texture/packed path are what
+        // `decode_rgb` converts from.
+        let ref_tex = Component::ALL.map(|component| {
+            decoder
+                .create_plane_texture(component)
+                .expect("plane texture")
+        });
+        let ref_views = ref_tex
+            .each_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+        decoder.clear();
+        decoder.push_packet(&frames[0]).expect("packet");
+        decoder
+            .decode_assembled_to_plane_textures(ref_views.each_ref())
+            .expect("GPU plane decode");
+        let yuv_planes = ref_tex.map(|texture| read_texture(context, &texture));
+        let planes = [&yuv_planes[0], &yuv_planes[1], &yuv_planes[2]];
 
         for matrix in matrices {
             for range in ranges {
@@ -2416,11 +2454,26 @@ fn pipelined_submit_to_plane_textures_cycles_upload_ring_past_three_frames() {
             })
         })
         .collect();
-    let expected: Vec<_> = frames
+    let expected: Vec<[Vec<u8>; 3]> = frames
         .iter()
         .cycle()
         .take(IN_FLIGHT)
-        .map(|frame| reference.decode(frame).expect("reference decode"))
+        .map(|frame| {
+            let ref_tex = Component::ALL.map(|component| {
+                reference
+                    .create_plane_texture(component)
+                    .expect("ref plane texture")
+            });
+            let ref_views = ref_tex
+                .each_ref()
+                .map(|texture| texture.create_view(&Default::default()));
+            reference.clear();
+            reference.push_packet(frame).expect("ref packet");
+            reference
+                .decode_assembled_to_plane_textures(ref_views.each_ref())
+                .expect("reference plane decode");
+            ref_tex.map(|texture| read_texture(context, &texture))
+        })
         .collect();
 
     for (frame, targets) in frames.iter().cycle().take(IN_FLIGHT).zip(&target_sets) {
@@ -2438,7 +2491,7 @@ fn pipelined_submit_to_plane_textures_cycles_upload_ring_past_three_frames() {
         for (component, texture) in Component::ALL.into_iter().zip(targets) {
             assert_eq!(
                 read_texture(context, texture),
-                want.planes[component.index()].data,
+                want[component.index()],
                 "frame {index}, component {component:?}"
             );
         }

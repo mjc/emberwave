@@ -62,6 +62,14 @@ pub mod shader_sources {
         include_str!("shaders/dequant_publish_tex.wgsl"),
         include_str!("shaders/dequant_main_subgroup.wgsl"),
     );
+    /// Fast dequantisation storing each quad in one rgba16float/rgba32float
+    /// atlas without subgroup operations, for adapters lacking
+    /// `wgpu::Features::SUBGROUP`. Not among [`ALL`].
+    pub const DEQUANT_QUADS_TEX_PORTABLE: &str = concat!(
+        include_str!("shaders/dequant_quads.wgsl"),
+        include_str!("shaders/dequant_publish_tex.wgsl"),
+        include_str!("shaders/dequant_main_portable.wgsl"),
+    );
     /// The blocks of detail a frame drawn in part lacks, after the
     /// dequantisation (decision D66).
     pub const CONCEAL: &str = include_str!("shaders/conceal.wgsl");
@@ -167,6 +175,13 @@ pub mod shader_sources {
     #[doc(hidden)]
     pub fn texture_shader_with_native_f16(source: &str, count: usize) -> String {
         super::pipelines::texture_shader_with_native_f16(source, count)
+    }
+
+    /// Rewrites a texture inverse shader to drop `subgroupShuffleXor` and write
+    /// each thread's four contiguous output quads directly.
+    #[doc(hidden)]
+    pub fn texture_shader_without_subgroups(source: &str) -> String {
+        super::pipelines::texture_shader_without_subgroups(source)
     }
 
     /// Every shader, by name, with its compute entry points.

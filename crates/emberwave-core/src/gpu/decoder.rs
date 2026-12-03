@@ -620,7 +620,8 @@ pub struct Decoder {
     idwt_planes: Option<Arc<Stage>>,
     texture_idwt_pipelines: TextureIdwtPipelines,
     native_f16: bool,
-    /// Subgroup texture inverse. Off when a transmitted band is odd, or subgroups are.
+    subgroup_quads: bool,
+    /// Texture-schedule inverse. Off when a transmitted band is odd or legacy `shader_f16` is set.
     texture_idwt: bool,
     /// Whether this decoder can store 8-bit planes straight into `r8unorm`
     /// storage textures via its active inverse path.
@@ -746,6 +747,7 @@ impl Decoder {
 
         let shader_f16 = context.supports_f16();
         let native_f16 = context.supports_native_f16();
+        let subgroup_quads = context.subgroup_quads();
         check_size(&device, "the wavelet pyramid", buffers.pyramid_floats * 4)?;
         if shader_f16 {
             check_size(
@@ -755,7 +757,7 @@ impl Decoder {
             )?;
         }
         check_size(&device, "the packed planes", buffers.packed_words * 4)?;
-        let atlas = if !shader_f16 && context.subgroup_quads() {
+        let atlas = if !shader_f16 {
             band_atlas(&layout, device.limits().max_texture_dimension_2d)
         } else {
             None
@@ -789,18 +791,23 @@ impl Decoder {
         // used holds none of its command buffers (decision D60).
         let turn = take_turn(context.turns.as_deref(), &device, &queue);
         let quad_dequant = fast_tiles
-            .then(|| dequant_quads_tex_stages(&device))
+            .then(|| dequant_quads_tex_stages(&device, subgroup_quads))
             .transpose()?;
         let texture_idwt_pipelines = context.texture_idwt_pipelines();
         let (idwt_planes, stores_planes) = if texture_idwt {
             let stores = if context.stores_planes() {
-                let _ = texture_idwt_pipelines.get_r8_texture(&device, native_f16)?;
+                let _ =
+                    texture_idwt_pipelines.get_r8_texture(&device, native_f16, subgroup_quads)?;
                 true
             } else {
-                let _ = texture_idwt_pipelines.get_packed_texture(&device, native_f16)?;
+                let _ = texture_idwt_pipelines.get_packed_texture(
+                    &device,
+                    native_f16,
+                    subgroup_quads,
+                )?;
                 false
             };
-            let _ = texture_idwt_pipelines.get_texture_coarse(&device)?;
+            let _ = texture_idwt_pipelines.get_texture_coarse(&device, subgroup_quads)?;
             (None, stores)
         } else {
             let stage = context.idwt_planes_pipeline();
@@ -1075,6 +1082,7 @@ impl Decoder {
                 idwt_planes,
                 texture_idwt_pipelines,
                 native_f16,
+                subgroup_quads,
                 texture_idwt,
                 stores_planes,
                 quad_dequant,
@@ -2227,12 +2235,14 @@ impl Decoder {
         });
 
         if self.texture_idwt && self.fast.is_some() {
-            let stages = self
-                .texture_idwt_pipelines
-                .get_r8_texture(&self.device, self.native_f16)?;
+            let stages = self.texture_idwt_pipelines.get_r8_texture(
+                &self.device,
+                self.native_f16,
+                self.subgroup_quads,
+            )?;
             let coarse_stages = self
                 .texture_idwt_pipelines
-                .get_texture_coarse(&self.device)?;
+                .get_texture_coarse(&self.device, self.subgroup_quads)?;
             let yuv420_plane_y = self.assembler.layout().chroma() == ChromaSubsampling::Yuv420;
             let (plane_stage, plane_ll_stage, plane_full_stage) = if yuv420_plane_y {
                 (
@@ -2551,12 +2561,14 @@ impl Decoder {
         }) {
             return Ok(Arc::clone(fill));
         }
-        let packed_stages = self
-            .texture_idwt_pipelines
-            .get_packed_texture(&self.device, self.native_f16)?;
+        let packed_stages = self.texture_idwt_pipelines.get_packed_texture(
+            &self.device,
+            self.native_f16,
+            self.subgroup_quads,
+        )?;
         let coarse_stages = self
             .texture_idwt_pipelines
-            .get_texture_coarse(&self.device)?;
+            .get_texture_coarse(&self.device, self.subgroup_quads)?;
         let yuv420_plane_y = self.assembler.layout().chroma() == ChromaSubsampling::Yuv420;
         let fill = Arc::new(self.bind_packed_texture(
             &packed_stages,
@@ -5175,9 +5187,6 @@ mod tests {
         let Some(context) = test_context() else {
             return;
         };
-        if !context.subgroup_quads() {
-            return;
-        }
 
         let even = Decoder::new(context, 64, 64, ChromaSubsampling::Yuv420).expect("64x64");
         assert_eq!(even.texture_idwt, !context.supports_f16());
@@ -5266,7 +5275,7 @@ mod tests {
         let Some(context) = test_context() else {
             return;
         };
-        if !context.subgroup_quads() || context.supports_f16() {
+        if context.supports_f16() {
             return;
         }
 
@@ -5753,7 +5762,7 @@ mod tests {
         let Some(context) = test_context() else {
             return;
         };
-        if !context.subgroup_quads() || context.supports_f16() {
+        if context.supports_f16() {
             return;
         }
 
@@ -6222,5 +6231,145 @@ mod tests {
             .chunks(padded as usize)
             .flat_map(|line| line[..row as usize].iter().copied())
             .collect()
+    }
+
+    #[test]
+    fn portable_texture_inverse_matches_subgroup_bit_for_bit() {
+        let Some(sg_ctx) = test_context() else {
+            return;
+        };
+        if !sg_ctx.subgroup_quads() || sg_ctx.supports_f16() {
+            return;
+        }
+        let mut portable_opts = crate::gpu::GpuOptions::from_env().unwrap_or_default();
+        portable_opts.subgroup_quads = false;
+        let portable_ctx = GpuContext::new(&portable_opts).expect("portable context");
+        assert!(!portable_ctx.subgroup_quads());
+
+        for (width, height, chroma) in [
+            (256u32, 128u32, ChromaSubsampling::Yuv420),
+            (320u32, 192u32, ChromaSubsampling::Yuv420),
+            (1280u32, 720u32, ChromaSubsampling::Yuv420),
+            (2560u32, 1440u32, ChromaSubsampling::Yuv420),
+            (256u32, 128u32, ChromaSubsampling::Yuv444),
+        ] {
+            let mut encoder = crate::encode::Encoder::new(
+                width,
+                height,
+                chroma,
+                crate::encode::Signalling::default(),
+            )
+            .expect("encoder");
+            let y: Vec<u8> = (0..height)
+                .flat_map(|row| {
+                    (0..width).map(move |col| {
+                        let ramp = (col * 255 / (width - 1)) as u8;
+                        let tex = ((col.wrapping_mul(17) ^ row.wrapping_mul(11)) & 63) as u8;
+                        ramp.wrapping_add(tex)
+                    })
+                })
+                .collect();
+            let (cw, ch) = match chroma {
+                ChromaSubsampling::Yuv420 => (width / 2, height / 2),
+                ChromaSubsampling::Yuv444 => (width, height),
+            };
+            let cb: Vec<u8> = (0..ch)
+                .flat_map(|row| (0..cw).map(move |col| ((col * 7 + row * 13 + 64) & 255) as u8))
+                .collect();
+            let cr: Vec<u8> = (0..ch)
+                .flat_map(|row| (0..cw).map(move |col| ((col * 19 + row * 5 + 128) & 255) as u8))
+                .collect();
+            let full = encoder.encode([&y, &cb, &cr], 4_000_000).expect("full");
+            let low = encoder.encode([&y, &cb, &cr], 20_000).expect("low");
+
+            let mut sg_dec = Decoder::new(sg_ctx, width, height, chroma).expect("sg decoder");
+            let mut pt_dec =
+                Decoder::new(&portable_ctx, width, height, chroma).expect("portable decoder");
+            assert!(sg_dec.texture_idwt);
+            assert!(pt_dec.texture_idwt);
+
+            let sg_tex = Component::ALL.map(|c| sg_dec.create_plane_texture(c).expect("sg plane"));
+            let pt_tex = Component::ALL.map(|c| pt_dec.create_plane_texture(c).expect("pt plane"));
+            let copy_usage = wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING;
+            let make_copy = |ctx: &GpuContext, c: Component| {
+                let (pw, ph) = match c {
+                    Component::Y => (width, height),
+                    Component::Cb | Component::Cr => (cw, ch),
+                };
+                ctx.device().create_texture(&wgpu::TextureDescriptor {
+                    label: Some("copy plane"),
+                    size: wgpu::Extent3d {
+                        width: pw,
+                        height: ph,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: PLANE_FORMAT,
+                    usage: copy_usage,
+                    view_formats: &[],
+                })
+            };
+            let sg_copy = Component::ALL.map(|c| make_copy(sg_ctx, c));
+            let pt_copy = Component::ALL.map(|c| make_copy(&portable_ctx, c));
+            let sg_views = sg_tex
+                .each_ref()
+                .map(|t| t.create_view(&Default::default()));
+            let pt_views = pt_tex
+                .each_ref()
+                .map(|t| t.create_view(&Default::default()));
+            let sg_copy_views = sg_copy
+                .each_ref()
+                .map(|t| t.create_view(&Default::default()));
+            let pt_copy_views = pt_copy
+                .each_ref()
+                .map(|t| t.create_view(&Default::default()));
+
+            for (label, pkt) in [("full", &full), ("low", &low)] {
+                sg_dec.clear();
+                pt_dec.clear();
+                sg_dec.push_packet(pkt).expect("sg copy push");
+                pt_dec.push_packet(pkt).expect("pt copy push");
+                sg_dec
+                    .decode_assembled_to_plane_textures(sg_copy_views.each_ref())
+                    .expect("sg copy planes");
+                pt_dec
+                    .decode_assembled_to_plane_textures(pt_copy_views.each_ref())
+                    .expect("pt copy planes");
+
+                sg_dec.clear();
+                pt_dec.clear();
+                sg_dec.push_packet(pkt).expect("sg push");
+                pt_dec.push_packet(pkt).expect("pt push");
+                sg_dec
+                    .decode_assembled_to_plane_textures(sg_views.each_ref())
+                    .expect("sg planes");
+                pt_dec
+                    .decode_assembled_to_plane_textures(pt_views.each_ref())
+                    .expect("pt planes");
+
+                for (i, c) in Component::ALL.into_iter().enumerate() {
+                    let sg_c = read_r8(sg_ctx, &sg_copy[i]);
+                    let pt_c = read_r8(&portable_ctx, &pt_copy[i]);
+                    let sg_s = read_r8(sg_ctx, &sg_tex[i]);
+                    let pt_s = read_r8(&portable_ctx, &pt_tex[i]);
+                    assert_eq!(
+                        pt_c, sg_c,
+                        "packed texture mismatch {width}x{height} {chroma:?} {label} {c:?}"
+                    );
+                    assert_eq!(
+                        pt_s, sg_s,
+                        "direct store mismatch {width}x{height} {chroma:?} {label} {c:?}"
+                    );
+                    assert_eq!(
+                        sg_s, sg_c,
+                        "store vs copy mismatch {width}x{height} {chroma:?} {label} {c:?}"
+                    );
+                }
+            }
+        }
     }
 }

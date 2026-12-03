@@ -56,6 +56,12 @@ pub struct GpuOptions {
     /// [`wgpu::Features::SHADER_F16`]. Ignored with `strict_webgpu`.
     #[doc(hidden)]
     pub shader_f16: bool,
+    /// Use subgroup shuffles and subgroup scans in the texture inverse and
+    /// atlas dequant when the adapter exposes [`wgpu::Features::SUBGROUP`].
+    /// Set to `false` (or `EMBERWAVE_SUBGROUP_QUADS=0`) to force the portable
+    /// non-subgroup texture path. Ignored with `strict_webgpu`.
+    #[doc(hidden)]
+    pub subgroup_quads: bool,
 }
 
 impl GpuOptions {
@@ -70,6 +76,7 @@ impl GpuOptions {
             plane_stores: true,
             shared_uploads: true,
             shader_f16: false,
+            subgroup_quads: true,
         }
     }
 
@@ -88,6 +95,10 @@ impl GpuOptions {
         if let Some(value) = std::env::var_os("EMBERWAVE_SHADER_F16") {
             let value = value.to_string_lossy();
             options.shader_f16 = value != "0" && !value.eq_ignore_ascii_case("false");
+        }
+        if let Some(value) = std::env::var_os("EMBERWAVE_SUBGROUP_QUADS") {
+            let value = value.to_string_lossy();
+            options.subgroup_quads = value != "0" && !value.eq_ignore_ascii_case("false");
         }
         Ok(options)
     }
@@ -274,7 +285,8 @@ impl GpuContext {
         let native_f16 =
             !options.strict_webgpu && adapter.features().contains(wgpu::Features::SHADER_F16);
         let subgroup_info = adapter.get_info();
-        let subgroup_quads = !options.strict_webgpu
+        let subgroup_quads = options.subgroup_quads
+            && !options.strict_webgpu
             && adapter.features().contains(wgpu::Features::SUBGROUP)
             && subgroup_quads_of(
                 subgroup_info.subgroup_min_size,
@@ -601,8 +613,11 @@ impl TextureIdwtPipelines {
         &self,
         device: &wgpu::Device,
         shader_f16: bool,
+        subgroup_quads: bool,
     ) -> Result<Arc<TextureStages>, GpuError> {
-        cached(&self.r8_texture, || idwt_texture_stages(device, shader_f16))
+        cached(&self.r8_texture, || {
+            idwt_texture_stages(device, shader_f16, subgroup_quads)
+        })
     }
 
     /// The texture-schedule pipelines packing 8-bit samples into `packed`.
@@ -610,17 +625,21 @@ impl TextureIdwtPipelines {
         &self,
         device: &wgpu::Device,
         shader_f16: bool,
+        subgroup_quads: bool,
     ) -> Result<Arc<PackedTextureStages>, GpuError> {
         cached(&self.packed_texture, || {
-            idwt_packed_texture_stages(device, shader_f16)
+            idwt_packed_texture_stages(device, shader_f16, subgroup_quads)
         })
     }
 
     pub(crate) fn get_texture_coarse(
         &self,
         device: &wgpu::Device,
+        subgroup_quads: bool,
     ) -> Result<Arc<CoarseTextureStages>, GpuError> {
-        cached(&self.texture_coarse, || idwt_texture_coarse_stages(device))
+        cached(&self.texture_coarse, || {
+            idwt_texture_coarse_stages(device, subgroup_quads)
+        })
     }
 }
 

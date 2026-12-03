@@ -28,8 +28,7 @@ fn store_plane_quad_y_edge(x: u32, y: u32, pw: u32, ph: u32, r: vec4<f32>) {
     if (x < pw && y + 1u < ph) { textureStore(plane_y, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
 }
 
-fn store_plane_quad(z: u32, x: u32, y: u32, full_tile: bool, pw: u32, ph: u32, q: vec4<f32>) {
-    let r = plane_norm(q);
+fn store_plane_quad(z: u32, x: u32, y: u32, full_tile: bool, pw: u32, ph: u32, r: vec4<f32>) {
     if (full_tile || (x + 1u < pw && y + 1u < ph)) {
         if (z == 0u) {
             store_plane_quad_y_full(x, y, r);
@@ -84,7 +83,14 @@ fn main_plane(
 
     let ll_only = (tile_mode == 1u) || (tile_mode == 2u && mask == 0u);
     fill_shared_tile(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
-    let quads = inverse_transform8x2_cols(tid, ll_only);
+    let raw = inverse_transform8x2_cols_raw(tid, ll_only);
+    let normed = array<vec4<f32>, 4>(
+        plane_norm(raw[0]),
+        plane_norm(raw[1]),
+        plane_norm(raw[2]),
+        plane_norm(raw[3]),
+    );
+    let quads = transpose_quads_4x4(tid & 3u, normed);
 
     let row = tid >> 2u;
     let c = tid & 3u;
@@ -121,25 +127,28 @@ fn main_plane_y(
 
     let ll_only = (tile_mode == 1u) || (tile_mode == 2u && mask == 0u);
     fill_shared_tile(0u, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
-    let quads = inverse_transform8x2_cols(tid, ll_only);
+    let raw = inverse_transform8x2_cols_raw(tid, ll_only);
+    let normed = array<vec4<f32>, 4>(
+        plane_norm(raw[0]),
+        plane_norm(raw[1]),
+        plane_norm(raw[2]),
+        plane_norm(raw[3]),
+    );
+    let quads = transpose_quads_4x4(tid & 3u, normed);
 
     let row = tid >> 2u;
     let c = tid & 3u;
     let base_x = u32(tile_x) + 2u * c;
     let base_y = u32(tile_y) + 2u * row;
-    let r0 = plane_norm(quads[0]);
-    let r1 = plane_norm(quads[1]);
-    let r2 = plane_norm(quads[2]);
-    let r3 = plane_norm(quads[3]);
     if ((u32(tile_x) + 32u <= pw) && (u32(tile_y) + 32u <= ph)) {
-        store_plane_quad_y_full(base_x + 0u, base_y, r0);
-        store_plane_quad_y_full(base_x + 8u, base_y, r1);
-        store_plane_quad_y_full(base_x + 16u, base_y, r2);
-        store_plane_quad_y_full(base_x + 24u, base_y, r3);
+        store_plane_quad_y_full(base_x + 0u, base_y, quads[0]);
+        store_plane_quad_y_full(base_x + 8u, base_y, quads[1]);
+        store_plane_quad_y_full(base_x + 16u, base_y, quads[2]);
+        store_plane_quad_y_full(base_x + 24u, base_y, quads[3]);
     } else {
-        store_plane_quad_y_edge(base_x + 0u, base_y, pw, ph, r0);
-        store_plane_quad_y_edge(base_x + 8u, base_y, pw, ph, r1);
-        store_plane_quad_y_edge(base_x + 16u, base_y, pw, ph, r2);
-        store_plane_quad_y_edge(base_x + 24u, base_y, pw, ph, r3);
+        store_plane_quad_y_edge(base_x + 0u, base_y, pw, ph, quads[0]);
+        store_plane_quad_y_edge(base_x + 8u, base_y, pw, ph, quads[1]);
+        store_plane_quad_y_edge(base_x + 16u, base_y, pw, ph, quads[2]);
+        store_plane_quad_y_edge(base_x + 24u, base_y, pw, ph, quads[3]);
     }
 }

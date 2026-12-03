@@ -756,3 +756,149 @@ fn the_r8_direct_store_texture_shaders_validate() {
         assert_eq!(storage_textures(&module), expected_textures, "{name}");
     }
 }
+
+#[test]
+fn the_portable_non_subgroup_texture_shaders_validate() {
+    // Portable atlas dequant without Capabilities::SUBGROUP.
+    let dequant = shader_sources::DEQUANT_QUADS_TEX_PORTABLE;
+    assert!(
+        !dequant
+            .lines()
+            .any(|line| line.split("//").next().unwrap_or("").contains("subgroup")),
+        "DEQUANT_QUADS_TEX_PORTABLE must not contain subgroup tokens"
+    );
+    let dequant_module = naga::front::wgsl::parse_str(dequant)
+        .unwrap_or_else(|e| panic!("dequant portable parse:\n{}", e.emit_to_string(dequant)));
+    Validator::new(
+        ValidationFlags::all(),
+        Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+    )
+    .validate(&dequant_module)
+    .unwrap_or_else(|e| panic!("dequant portable validate: {e:?}"));
+
+    let f16_in_f32 = Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+    let f16_native = Capabilities::SHADER_FLOAT16 | Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+
+    for (name, source, caps, expected_wg_bytes) in [
+        (
+            "idwt_subgroup_tex_portable",
+            shader_sources::texture_shader_without_subgroups(shader_sources::IDWT_SUBGROUP_TEX),
+            Capabilities::empty(),
+            6560u32,
+        ),
+        (
+            "idwt_subgroup_tex_r8_portable",
+            shader_sources::texture_shader_without_subgroups(shader_sources::IDWT_SUBGROUP_TEX_R8),
+            Capabilities::empty(),
+            6560u32,
+        ),
+        (
+            "idwt_subgroup_tex_l1_portable",
+            shader_sources::texture_shader_without_subgroups(shader_sources::IDWT_SUBGROUP_TEX_L1),
+            f16_in_f32,
+            3280u32,
+        ),
+        (
+            "idwt_subgroup_tex_l1_r8_portable",
+            shader_sources::texture_shader_without_subgroups(
+                shader_sources::IDWT_SUBGROUP_TEX_L1_R8,
+            ),
+            f16_in_f32,
+            3280u32,
+        ),
+        (
+            "idwt_subgroup_tex_l1_r8_portable_f16",
+            shader_sources::texture_shader_without_subgroups(
+                &shader_sources::texture_shader_with_native_f16(
+                    shader_sources::IDWT_SUBGROUP_TEX_L1_R8,
+                    820,
+                ),
+            ),
+            f16_native,
+            3280u32,
+        ),
+        (
+            "idwt_plane_y_ll_portable",
+            shader_sources::texture_shader_without_subgroups(shader_sources::IDWT_PLANE_Y_LL),
+            f16_in_f32,
+            1680u32,
+        ),
+        (
+            "idwt_plane_y_ll_r8_portable_f16",
+            shader_sources::texture_shader_without_subgroups(
+                &shader_sources::texture_shader_with_native_f16(
+                    shader_sources::IDWT_PLANE_Y_LL_R8,
+                    420,
+                ),
+            ),
+            f16_native,
+            1680u32,
+        ),
+        (
+            "idwt_plane_y_full_portable",
+            shader_sources::texture_shader_without_subgroups(shader_sources::IDWT_PLANE_Y_FULL),
+            f16_in_f32,
+            3280u32,
+        ),
+        (
+            "idwt_plane_y_full_r8_portable_f16",
+            shader_sources::texture_shader_without_subgroups(
+                &shader_sources::texture_shader_with_native_f16(
+                    shader_sources::IDWT_PLANE_Y_FULL_R8,
+                    820,
+                ),
+            ),
+            f16_native,
+            3280u32,
+        ),
+        (
+            "idwt_subgroup_tex_f32_portable",
+            shader_sources::texture_shader_without_subgroups(shader_sources::IDWT_SUBGROUP_TEX_F32),
+            Capabilities::empty(),
+            6560u32,
+        ),
+        (
+            "idwt_subgroup_tex_f32_to_f16_portable",
+            shader_sources::texture_shader_without_subgroups(shader_sources::IDWT_SUBGROUP_TEX_F32)
+                .replacen(
+                    "texture_storage_2d_array<rgba32float, write>",
+                    "texture_storage_2d_array<rgba16float, write>",
+                    1,
+                ),
+            Capabilities::empty(),
+            6560u32,
+        ),
+    ] {
+        assert!(
+            !source
+                .lines()
+                .any(|line| line.split("//").next().unwrap_or("").contains("subgroup")),
+            "{name} must not contain subgroup tokens"
+        );
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{name} does not parse:\n{}", e.emit_to_string(&source)));
+        Validator::new(ValidationFlags::all(), caps)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} does not validate: {e:?}"));
+
+        for entry in &module.entry_points {
+            assert_eq!(entry.workgroup_size, [64, 1, 1], "{name}::{}", entry.name);
+        }
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).expect("layout");
+        let workgroup: Vec<(String, u32)> = module
+            .global_variables
+            .iter()
+            .filter(|(_, variable)| variable.space == naga::AddressSpace::WorkGroup)
+            .map(|(_, variable)| {
+                let var_name = variable.name.clone().unwrap_or_default();
+                (var_name, layouter[variable.ty].size)
+            })
+            .collect();
+        assert_eq!(
+            workgroup,
+            [("shared_block".to_owned(), expected_wg_bytes)],
+            "{name}"
+        );
+    }
+}

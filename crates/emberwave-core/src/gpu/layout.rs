@@ -482,11 +482,14 @@ fn pack_atlas_shelf(
         if !select_level(level) {
             continue;
         }
-        if info.width < 2 || info.height < 2 || info.width % 2 != 0 || info.height % 2 != 0 {
+        if info.width < 2
+            || info.height < 2
+            || (level + 1 < DECOMPOSITION_LEVELS && (info.width % 2 != 0 || info.height % 2 != 0))
+        {
             return None;
         }
-        let qw = info.width / 2;
-        let qh = info.height / 2;
+        let qw = info.width.div_ceil(2);
+        let qh = info.height.div_ceil(2);
         if qw > max_dimension || qh > max_dimension || qw > 0xFFFF || qh > 0xFFFF {
             return None;
         }
@@ -1210,7 +1213,7 @@ mod tests {
         let odd = FrameLayout::new(160, 128, ChromaSubsampling::Yuv420).unwrap();
         assert!(band_atlas(&odd, 8192).is_none());
 
-        for (width, height) in [(128, 128), (3840, 2160)] {
+        for (width, height) in [(128, 128), (1280, 720), (2560, 1440), (3840, 2160)] {
             let layout = FrameLayout::new(width, height, ChromaSubsampling::Yuv420).unwrap();
             let atlas = band_atlas(&layout, 8192).expect("even bands");
             assert_eq!(atlas.f16_width % 32, 0);
@@ -1227,8 +1230,8 @@ mod tests {
             for (component, level, band, info) in layout.bands() {
                 let (x, y) = atlas.origin[component.index()][level][band.index()]
                     .expect("a transmitted band has an origin");
-                let qw = info.width / 2;
-                let qh = info.height / 2;
+                let qw = info.width.div_ceil(2);
+                let qh = info.height.div_ceil(2);
                 let (aw, ah, placed) = if level < CODED_FP16_LEVELS {
                     (atlas.f16_width, atlas.f16_height, &mut placed_f16)
                 } else {
