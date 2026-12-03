@@ -331,7 +331,7 @@ fn cover_edge(lqx: u32, lqy: u32, z: u32, tile_x: i32, tile_y: i32, bw: i32, bh:
     }
 }
 
-fn inverse_transform8x2(tid: u32) {
+fn lift_row_8x2(tid: u32) -> Quads4 {
     let row = tid >> 2u;
     let c = tid & 3u;
     let x0 = c * 8u;
@@ -378,18 +378,12 @@ fn inverse_transform8x2(tid: u32) {
     v9 = v9 - ALPHA * (v8 + v10);
     v11 = v11 - ALPHA * (v10 + v12);
 
-    workgroupBarrier();
-
-    let dy0 = c * 4u;
-    let dx0 = row * 2u;
-    store_shared(dy0 + 0u, dx0 + 0u, vec2<f32>(v4.x, v5.x));
-    store_shared(dy0 + 0u, dx0 + 1u, vec2<f32>(v4.y, v5.y));
-    store_shared(dy0 + 1u, dx0 + 0u, vec2<f32>(v6.x, v7.x));
-    store_shared(dy0 + 1u, dx0 + 1u, vec2<f32>(v6.y, v7.y));
-    store_shared(dy0 + 2u, dx0 + 0u, vec2<f32>(v8.x, v9.x));
-    store_shared(dy0 + 2u, dx0 + 1u, vec2<f32>(v8.y, v9.y));
-    store_shared(dy0 + 3u, dx0 + 0u, vec2<f32>(v10.x, v11.x));
-    store_shared(dy0 + 3u, dx0 + 1u, vec2<f32>(v10.y, v11.y));
+    return Quads4(
+        vec4<f32>(v4.x, v5.x, v4.y, v5.y),
+        vec4<f32>(v6.x, v7.x, v6.y, v7.y),
+        vec4<f32>(v8.x, v9.x, v8.y, v9.y),
+        vec4<f32>(v10.x, v11.x, v10.y, v11.y),
+    );
 }
 
 fn inverse_transform4x2(tid: u32) {
@@ -438,7 +432,7 @@ fn inverse_transform4x2(tid: u32) {
     store_shared(dy0 + 1u, dx0 + 1u, vec2<f32>(v6.y, v7.y));
 }
 
-fn inverse_transform8x2_ll(tid: u32) {
+fn lift_row_8x2_ll(tid: u32) -> Quads4 {
     let row = tid >> 2u;
     let c = tid & 3u;
     let x0 = c * 8u;
@@ -469,14 +463,12 @@ fn inverse_transform8x2_ll(tid: u32) {
     o3 = o3 - ALPHA * (e3 + e4);
     o4 = o4 - ALPHA * (e4 + e5);
 
-    workgroupBarrier();
-
-    let dy0 = c * 4u;
-    let dx0 = row * 2u;
-    store_shared(dy0 + 0u, dx0, vec2<f32>(e1, o1));
-    store_shared(dy0 + 1u, dx0, vec2<f32>(e2, o2));
-    store_shared(dy0 + 2u, dx0, vec2<f32>(e3, o3));
-    store_shared(dy0 + 3u, dx0, vec2<f32>(e4, o4));
+    return Quads4(
+        vec4<f32>(e1, o1, 0.0, 0.0),
+        vec4<f32>(e2, o2, 0.0, 0.0),
+        vec4<f32>(e3, o3, 0.0, 0.0),
+        vec4<f32>(e4, o4, 0.0, 0.0),
+    );
 }
 
 fn inverse_transform4x2_ll(tid: u32) {
@@ -792,11 +784,31 @@ fn fill_shared_tile(
     }
     workgroupBarrier();
 
+    var row_quads: Quads4;
     if (ll_only) {
-        inverse_transform8x2_ll(tid);
+        row_quads = lift_row_8x2_ll(tid);
+    } else {
+        row_quads = lift_row_8x2(tid);
+    }
+    workgroupBarrier();
+
+    let dy0 = (tid & 3u) * 4u;
+    let dx0 = (tid >> 2u) * 2u;
+    if (ll_only) {
+        store_shared(dy0 + 0u, dx0, row_quads.q0.xy);
+        store_shared(dy0 + 1u, dx0, row_quads.q1.xy);
+        store_shared(dy0 + 2u, dx0, row_quads.q2.xy);
+        store_shared(dy0 + 3u, dx0, row_quads.q3.xy);
         inverse_transform4x2_ll(tid);
     } else {
-        inverse_transform8x2(tid);
+        store_shared(dy0 + 0u, dx0 + 0u, row_quads.q0.xy);
+        store_shared(dy0 + 0u, dx0 + 1u, row_quads.q0.zw);
+        store_shared(dy0 + 1u, dx0 + 0u, row_quads.q1.xy);
+        store_shared(dy0 + 1u, dx0 + 1u, row_quads.q1.zw);
+        store_shared(dy0 + 2u, dx0 + 0u, row_quads.q2.xy);
+        store_shared(dy0 + 2u, dx0 + 1u, row_quads.q2.zw);
+        store_shared(dy0 + 3u, dx0 + 0u, row_quads.q3.xy);
+        store_shared(dy0 + 3u, dx0 + 1u, row_quads.q3.zw);
         inverse_transform4x2(tid);
     }
     workgroupBarrier();

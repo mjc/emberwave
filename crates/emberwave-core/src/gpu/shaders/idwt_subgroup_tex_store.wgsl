@@ -11,50 +11,38 @@ fn plane_norm(v: vec4<f32>) -> vec4<f32> {
     return round(clamp(v + vec4<f32>(DC_SHIFT), vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) * (1.0 / 255.0);
 }
 
-fn store_plane_quad_y_full(x: u32, y: u32, r: vec4<f32>) {
-    textureStore(plane_y, vec2<u32>(x + 0u, y + 0u), vec4<f32>(r.x, 0.0, 0.0, 1.0));
-    textureStore(plane_y, vec2<u32>(x + 1u, y + 0u), vec4<f32>(r.y, 0.0, 0.0, 1.0));
-    textureStore(plane_y, vec2<u32>(x + 0u, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0));
-    textureStore(plane_y, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0));
-}
-
 fn store_plane_quad_y_edge(x: u32, y: u32, pw: u32, ph: u32, r: vec4<f32>) {
-    if (x + 1u < pw && y + 1u < ph) {
-        store_plane_quad_y_full(x, y, r);
-    } else {
-        if (x < pw && y < ph) { textureStore(plane_y, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
-        if (x + 1u < pw && y < ph) { textureStore(plane_y, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
-        if (x < pw && y + 1u < ph) { textureStore(plane_y, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
+    if (y < ph) {
+        if (x < pw) { textureStore(plane_y, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
+        if (x + 1u < pw) { textureStore(plane_y, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
+    }
+    if (y + 1u < ph) {
+        if (x < pw) { textureStore(plane_y, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
+        if (x + 1u < pw) { textureStore(plane_y, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0)); }
     }
 }
 
-fn store_plane_quad(z: u32, x: u32, y: u32, full_tile: bool, pw: u32, ph: u32, r: vec4<f32>) {
-    if (full_tile || (x + 1u < pw && y + 1u < ph)) {
-        if (z == 0u) {
-            store_plane_quad_y_full(x, y, r);
-        } else if (z == 1u) {
-            textureStore(plane_cb, vec2<u32>(x + 0u, y + 0u), vec4<f32>(r.x, 0.0, 0.0, 1.0));
-            textureStore(plane_cb, vec2<u32>(x + 1u, y + 0u), vec4<f32>(r.y, 0.0, 0.0, 1.0));
-            textureStore(plane_cb, vec2<u32>(x + 0u, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0));
-            textureStore(plane_cb, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0));
-        } else {
-            textureStore(plane_cr, vec2<u32>(x + 0u, y + 0u), vec4<f32>(r.x, 0.0, 0.0, 1.0));
-            textureStore(plane_cr, vec2<u32>(x + 1u, y + 0u), vec4<f32>(r.y, 0.0, 0.0, 1.0));
-            textureStore(plane_cr, vec2<u32>(x + 0u, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0));
-            textureStore(plane_cr, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0));
-        }
-    } else if (z == 0u) {
-        if (x < pw && y < ph) { textureStore(plane_y, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
-        if (x + 1u < pw && y < ph) { textureStore(plane_y, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
-        if (x < pw && y + 1u < ph) { textureStore(plane_y, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
+fn store_plane_quad(z: u32, x: u32, y: u32, pw: u32, ph: u32, r: vec4<f32>) {
+    if (z == 0u) {
+        store_plane_quad_y_edge(x, y, pw, ph, r);
     } else if (z == 1u) {
-        if (x < pw && y < ph) { textureStore(plane_cb, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
-        if (x + 1u < pw && y < ph) { textureStore(plane_cb, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
-        if (x < pw && y + 1u < ph) { textureStore(plane_cb, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
+        if (y < ph) {
+            if (x < pw) { textureStore(plane_cb, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
+            if (x + 1u < pw) { textureStore(plane_cb, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
+        }
+        if (y + 1u < ph) {
+            if (x < pw) { textureStore(plane_cb, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
+            if (x + 1u < pw) { textureStore(plane_cb, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0)); }
+        }
     } else {
-        if (x < pw && y < ph) { textureStore(plane_cr, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
-        if (x + 1u < pw && y < ph) { textureStore(plane_cr, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
-        if (x < pw && y + 1u < ph) { textureStore(plane_cr, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
+        if (y < ph) {
+            if (x < pw) { textureStore(plane_cr, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
+            if (x + 1u < pw) { textureStore(plane_cr, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
+        }
+        if (y + 1u < ph) {
+            if (x < pw) { textureStore(plane_cr, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
+            if (x + 1u < pw) { textureStore(plane_cr, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0)); }
+        }
     }
 }
 
@@ -88,22 +76,17 @@ fn main_plane(
     );
     let quads = transpose_quads_4x4(tid & 3u, normed);
 
-    let pw = params.comps[z].plane_width;
-    let ph = params.comps[z].plane_height;
+    let comp = params.comps[z];
+    let pw = comp.plane_width;
+    let ph = comp.plane_height;
     let row = tid >> 2u;
     let c = tid & 3u;
     let base_x = u32(tile_x) + 2u * c;
     let base_y = u32(tile_y) + 2u * row;
-    let full_tile = (u32(tile_x) + 32u <= pw) && (u32(tile_y) + 32u <= ph);
-    let n_quads = 4u + min(pw, 0u);
-    for (var s = 0u; s < n_quads; s = s + 1u) {
-        let q = select(
-            select(quads.q0, quads.q1, s == 1u),
-            select(quads.q2, quads.q3, s == 3u),
-            s >= 2u,
-        );
-        store_plane_quad(z, base_x + 8u * s, base_y, full_tile, pw, ph, q);
-    }
+    store_plane_quad(z, base_x + 0u, base_y, pw, ph, quads.q0);
+    store_plane_quad(z, base_x + 8u, base_y, pw, ph, quads.q1);
+    store_plane_quad(z, base_x + 16u, base_y, pw, ph, quads.q2);
+    store_plane_quad(z, base_x + 24u, base_y, pw, ph, quads.q3);
 }
 
 // YUV420 level 0: luma-only plane writes (drops plane_cb/plane_cr bindings and
@@ -137,21 +120,15 @@ fn main_plane_y(
     );
     let quads = transpose_quads_4x4(tid & 3u, normed);
 
-    let pw = params.comps[0].plane_width;
-    let ph = params.comps[0].plane_height;
+    let comp = params.comps[0];
+    let pw = comp.plane_width;
+    let ph = comp.plane_height;
     let row = tid >> 2u;
     let c = tid & 3u;
     let base_x = u32(tile_x) + 2u * c;
     let base_y = u32(tile_y) + 2u * row;
-    if ((u32(tile_x) + 32u <= pw) && (u32(tile_y) + 32u <= ph)) {
-        store_plane_quad_y_full(base_x + 0u, base_y, quads.q0);
-        store_plane_quad_y_full(base_x + 8u, base_y, quads.q1);
-        store_plane_quad_y_full(base_x + 16u, base_y, quads.q2);
-        store_plane_quad_y_full(base_x + 24u, base_y, quads.q3);
-    } else {
-        store_plane_quad_y_edge(base_x + 0u, base_y, pw, ph, quads.q0);
-        store_plane_quad_y_edge(base_x + 8u, base_y, pw, ph, quads.q1);
-        store_plane_quad_y_edge(base_x + 16u, base_y, pw, ph, quads.q2);
-        store_plane_quad_y_edge(base_x + 24u, base_y, pw, ph, quads.q3);
-    }
+    store_plane_quad_y_edge(base_x + 0u, base_y, pw, ph, quads.q0);
+    store_plane_quad_y_edge(base_x + 8u, base_y, pw, ph, quads.q1);
+    store_plane_quad_y_edge(base_x + 16u, base_y, pw, ph, quads.q2);
+    store_plane_quad_y_edge(base_x + 24u, base_y, pw, ph, quads.q3);
 }

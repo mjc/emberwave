@@ -641,8 +641,16 @@ pub(crate) fn texture_shader_without_subgroups(source: &str) -> String {
             "let base_x = u32(tile_x) + 8u * c;",
         )
         .replace(
-            "store_plane_quad(z, base_x + 8u * s,",
-            "store_plane_quad(z, base_x + 2u * s,",
+            "store_plane_quad(z, base_x + 8u,",
+            "store_plane_quad(z, base_x + 2u,",
+        )
+        .replace(
+            "store_plane_quad(z, base_x + 16u,",
+            "store_plane_quad(z, base_x + 4u,",
+        )
+        .replace(
+            "store_plane_quad(z, base_x + 24u,",
+            "store_plane_quad(z, base_x + 6u,",
         )
         .replace(
             "store_plane_quad_y_full(base_x + 8u,",

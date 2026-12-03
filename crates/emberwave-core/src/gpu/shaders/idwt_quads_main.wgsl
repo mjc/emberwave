@@ -20,14 +20,13 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
     let mask = ((packed_id >> 12u) & 7u) | ((packed_id >> 25u) & 7u);
     let z = (packed_id >> 28u) & 3u;
     let tile_mode = packed_id >> 30u;
-    let comp = params.comps[z];
     let tile_x = i32(tile_ix * TILE);
     let tile_y = i32(tile_iy * TILE_H);
     let out_width = i32(params.image_width);
     let out_height = i32(params.image_height);
     init_levels(tid);
 
-    run_rows(comp, tile_x, tile_y, out_width, out_height, tid, tile_mode, mask);
+    run_rows(params.comps[z], tile_x, tile_y, out_width, out_height, tid, tile_mode, mask);
     workgroupBarrier();
 
     let column = tid % TILE;
@@ -69,6 +68,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         nb[7] = odd_column[odd_at(segment, 7u, slot)];
     }
 
+    let comp = params.comps[z];
     let x = tile_x + i32(column);
     let y = tile_y + i32(8u * segment);
     publish(comp, column, x, y, out_width, out_height, &v, &nb);

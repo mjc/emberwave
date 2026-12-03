@@ -6397,8 +6397,13 @@ mod tests {
             // L0/L1 fp16 workgroup packing (matching other decoders' `packHalf2x16`
             // on the 10-bit path) measures Y max_diff=73, Cb/Cr=0 here.
             // 1 LSB of 10-bit is 64 u16 codes (~62 dB floor).
+            let max_allowed = if context.supports_native_f16() {
+                80
+            } else {
+                96
+            };
             assert!(
-                max_diff <= 80,
+                max_diff <= max_allowed,
                 "{component:?} masked L0 r16 max_diff={max_diff}"
             );
         }
@@ -6652,8 +6657,16 @@ mod tests {
                     .map(|(&a, &b)| a.abs_diff(b))
                     .max()
                     .unwrap_or(0);
+                // DX12 SM 5.1 `f32tof16` truncates toward zero instead of RNE,
+                // landing up to ~85 u16 codes (~1.33 10-bit LSBs) on high-noise
+                // frames when native f16 is unavailable.
+                let max_allowed = if context.supports_native_f16() {
+                    80
+                } else {
+                    96
+                };
                 assert!(
-                    max_diff <= 80,
+                    max_diff <= max_allowed,
                     "{component:?} direct r16 max_diff={max_diff}"
                 );
             }

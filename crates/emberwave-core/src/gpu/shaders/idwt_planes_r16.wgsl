@@ -38,73 +38,72 @@ fn store_vertical_8(
     s6: f32,
     s7: f32,
 ) {
-    if (x >= comp.plane_width || y >= comp.plane_height) {
-        return;
-    }
-    let h = comp.plane_height;
-    let full_y = y + 7u < h;
-    switch (component) {
-        case 0u: {
-            if (full_y) {
-                textureStore(plane_y, vec2<u32>(x, y + 0u), texel16(s0));
-                textureStore(plane_y, vec2<u32>(x, y + 1u), texel16(s1));
-                textureStore(plane_y, vec2<u32>(x, y + 2u), texel16(s2));
-                textureStore(plane_y, vec2<u32>(x, y + 3u), texel16(s3));
-                textureStore(plane_y, vec2<u32>(x, y + 4u), texel16(s4));
-                textureStore(plane_y, vec2<u32>(x, y + 5u), texel16(s5));
-                textureStore(plane_y, vec2<u32>(x, y + 6u), texel16(s6));
-                textureStore(plane_y, vec2<u32>(x, y + 7u), texel16(s7));
-            } else {
-                if (y + 0u < h) { textureStore(plane_y, vec2<u32>(x, y + 0u), texel16(s0)); }
-                if (y + 1u < h) { textureStore(plane_y, vec2<u32>(x, y + 1u), texel16(s1)); }
-                if (y + 2u < h) { textureStore(plane_y, vec2<u32>(x, y + 2u), texel16(s2)); }
-                if (y + 3u < h) { textureStore(plane_y, vec2<u32>(x, y + 3u), texel16(s3)); }
-                if (y + 4u < h) { textureStore(plane_y, vec2<u32>(x, y + 4u), texel16(s4)); }
-                if (y + 5u < h) { textureStore(plane_y, vec2<u32>(x, y + 5u), texel16(s5)); }
-                if (y + 6u < h) { textureStore(plane_y, vec2<u32>(x, y + 6u), texel16(s6)); }
-                if (y + 7u < h) { textureStore(plane_y, vec2<u32>(x, y + 7u), texel16(s7)); }
+    if (x < comp.plane_width && y < comp.plane_height) {
+        let h = comp.plane_height;
+        let full_y = y + 7u < h;
+        switch (component) {
+            case 0u: {
+                if (full_y) {
+                    textureStore(plane_y, vec2<u32>(x, y + 0u), texel16(s0));
+                    textureStore(plane_y, vec2<u32>(x, y + 1u), texel16(s1));
+                    textureStore(plane_y, vec2<u32>(x, y + 2u), texel16(s2));
+                    textureStore(plane_y, vec2<u32>(x, y + 3u), texel16(s3));
+                    textureStore(plane_y, vec2<u32>(x, y + 4u), texel16(s4));
+                    textureStore(plane_y, vec2<u32>(x, y + 5u), texel16(s5));
+                    textureStore(plane_y, vec2<u32>(x, y + 6u), texel16(s6));
+                    textureStore(plane_y, vec2<u32>(x, y + 7u), texel16(s7));
+                } else {
+                    if (y + 0u < h) { textureStore(plane_y, vec2<u32>(x, y + 0u), texel16(s0)); }
+                    if (y + 1u < h) { textureStore(plane_y, vec2<u32>(x, y + 1u), texel16(s1)); }
+                    if (y + 2u < h) { textureStore(plane_y, vec2<u32>(x, y + 2u), texel16(s2)); }
+                    if (y + 3u < h) { textureStore(plane_y, vec2<u32>(x, y + 3u), texel16(s3)); }
+                    if (y + 4u < h) { textureStore(plane_y, vec2<u32>(x, y + 4u), texel16(s4)); }
+                    if (y + 5u < h) { textureStore(plane_y, vec2<u32>(x, y + 5u), texel16(s5)); }
+                    if (y + 6u < h) { textureStore(plane_y, vec2<u32>(x, y + 6u), texel16(s6)); }
+                    if (y + 7u < h) { textureStore(plane_y, vec2<u32>(x, y + 7u), texel16(s7)); }
+                }
             }
-        }
-        case 1u: {
-            if (full_y) {
-                textureStore(plane_cb, vec2<u32>(x, y + 0u), texel16(s0));
-                textureStore(plane_cb, vec2<u32>(x, y + 1u), texel16(s1));
-                textureStore(plane_cb, vec2<u32>(x, y + 2u), texel16(s2));
-                textureStore(plane_cb, vec2<u32>(x, y + 3u), texel16(s3));
-                textureStore(plane_cb, vec2<u32>(x, y + 4u), texel16(s4));
-                textureStore(plane_cb, vec2<u32>(x, y + 5u), texel16(s5));
-                textureStore(plane_cb, vec2<u32>(x, y + 6u), texel16(s6));
-                textureStore(plane_cb, vec2<u32>(x, y + 7u), texel16(s7));
-            } else {
-                if (y + 0u < h) { textureStore(plane_cb, vec2<u32>(x, y + 0u), texel16(s0)); }
-                if (y + 1u < h) { textureStore(plane_cb, vec2<u32>(x, y + 1u), texel16(s1)); }
-                if (y + 2u < h) { textureStore(plane_cb, vec2<u32>(x, y + 2u), texel16(s2)); }
-                if (y + 3u < h) { textureStore(plane_cb, vec2<u32>(x, y + 3u), texel16(s3)); }
-                if (y + 4u < h) { textureStore(plane_cb, vec2<u32>(x, y + 4u), texel16(s4)); }
-                if (y + 5u < h) { textureStore(plane_cb, vec2<u32>(x, y + 5u), texel16(s5)); }
-                if (y + 6u < h) { textureStore(plane_cb, vec2<u32>(x, y + 6u), texel16(s6)); }
-                if (y + 7u < h) { textureStore(plane_cb, vec2<u32>(x, y + 7u), texel16(s7)); }
+            case 1u: {
+                if (full_y) {
+                    textureStore(plane_cb, vec2<u32>(x, y + 0u), texel16(s0));
+                    textureStore(plane_cb, vec2<u32>(x, y + 1u), texel16(s1));
+                    textureStore(plane_cb, vec2<u32>(x, y + 2u), texel16(s2));
+                    textureStore(plane_cb, vec2<u32>(x, y + 3u), texel16(s3));
+                    textureStore(plane_cb, vec2<u32>(x, y + 4u), texel16(s4));
+                    textureStore(plane_cb, vec2<u32>(x, y + 5u), texel16(s5));
+                    textureStore(plane_cb, vec2<u32>(x, y + 6u), texel16(s6));
+                    textureStore(plane_cb, vec2<u32>(x, y + 7u), texel16(s7));
+                } else {
+                    if (y + 0u < h) { textureStore(plane_cb, vec2<u32>(x, y + 0u), texel16(s0)); }
+                    if (y + 1u < h) { textureStore(plane_cb, vec2<u32>(x, y + 1u), texel16(s1)); }
+                    if (y + 2u < h) { textureStore(plane_cb, vec2<u32>(x, y + 2u), texel16(s2)); }
+                    if (y + 3u < h) { textureStore(plane_cb, vec2<u32>(x, y + 3u), texel16(s3)); }
+                    if (y + 4u < h) { textureStore(plane_cb, vec2<u32>(x, y + 4u), texel16(s4)); }
+                    if (y + 5u < h) { textureStore(plane_cb, vec2<u32>(x, y + 5u), texel16(s5)); }
+                    if (y + 6u < h) { textureStore(plane_cb, vec2<u32>(x, y + 6u), texel16(s6)); }
+                    if (y + 7u < h) { textureStore(plane_cb, vec2<u32>(x, y + 7u), texel16(s7)); }
+                }
             }
-        }
-        default: {
-            if (full_y) {
-                textureStore(plane_cr, vec2<u32>(x, y + 0u), texel16(s0));
-                textureStore(plane_cr, vec2<u32>(x, y + 1u), texel16(s1));
-                textureStore(plane_cr, vec2<u32>(x, y + 2u), texel16(s2));
-                textureStore(plane_cr, vec2<u32>(x, y + 3u), texel16(s3));
-                textureStore(plane_cr, vec2<u32>(x, y + 4u), texel16(s4));
-                textureStore(plane_cr, vec2<u32>(x, y + 5u), texel16(s5));
-                textureStore(plane_cr, vec2<u32>(x, y + 6u), texel16(s6));
-                textureStore(plane_cr, vec2<u32>(x, y + 7u), texel16(s7));
-            } else {
-                if (y + 0u < h) { textureStore(plane_cr, vec2<u32>(x, y + 0u), texel16(s0)); }
-                if (y + 1u < h) { textureStore(plane_cr, vec2<u32>(x, y + 1u), texel16(s1)); }
-                if (y + 2u < h) { textureStore(plane_cr, vec2<u32>(x, y + 2u), texel16(s2)); }
-                if (y + 3u < h) { textureStore(plane_cr, vec2<u32>(x, y + 3u), texel16(s3)); }
-                if (y + 4u < h) { textureStore(plane_cr, vec2<u32>(x, y + 4u), texel16(s4)); }
-                if (y + 5u < h) { textureStore(plane_cr, vec2<u32>(x, y + 5u), texel16(s5)); }
-                if (y + 6u < h) { textureStore(plane_cr, vec2<u32>(x, y + 6u), texel16(s6)); }
-                if (y + 7u < h) { textureStore(plane_cr, vec2<u32>(x, y + 7u), texel16(s7)); }
+            default: {
+                if (full_y) {
+                    textureStore(plane_cr, vec2<u32>(x, y + 0u), texel16(s0));
+                    textureStore(plane_cr, vec2<u32>(x, y + 1u), texel16(s1));
+                    textureStore(plane_cr, vec2<u32>(x, y + 2u), texel16(s2));
+                    textureStore(plane_cr, vec2<u32>(x, y + 3u), texel16(s3));
+                    textureStore(plane_cr, vec2<u32>(x, y + 4u), texel16(s4));
+                    textureStore(plane_cr, vec2<u32>(x, y + 5u), texel16(s5));
+                    textureStore(plane_cr, vec2<u32>(x, y + 6u), texel16(s6));
+                    textureStore(plane_cr, vec2<u32>(x, y + 7u), texel16(s7));
+                } else {
+                    if (y + 0u < h) { textureStore(plane_cr, vec2<u32>(x, y + 0u), texel16(s0)); }
+                    if (y + 1u < h) { textureStore(plane_cr, vec2<u32>(x, y + 1u), texel16(s1)); }
+                    if (y + 2u < h) { textureStore(plane_cr, vec2<u32>(x, y + 2u), texel16(s2)); }
+                    if (y + 3u < h) { textureStore(plane_cr, vec2<u32>(x, y + 3u), texel16(s3)); }
+                    if (y + 4u < h) { textureStore(plane_cr, vec2<u32>(x, y + 4u), texel16(s4)); }
+                    if (y + 5u < h) { textureStore(plane_cr, vec2<u32>(x, y + 5u), texel16(s5)); }
+                    if (y + 6u < h) { textureStore(plane_cr, vec2<u32>(x, y + 6u), texel16(s6)); }
+                    if (y + 7u < h) { textureStore(plane_cr, vec2<u32>(x, y + 7u), texel16(s7)); }
+                }
             }
         }
     }

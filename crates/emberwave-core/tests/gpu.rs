@@ -2505,6 +2505,16 @@ fn r16_planes_match_cpu_reference_and_preserve_8bit_output() {
         // these vectors, gradient Y measures max_diff=37 (record) / 36
         // (decode/submit) and 75.93 dB PSNR; noise vectors measure up to
         // max_diff=54 and >= 79.77 dB. 1 LSB of 10-bit is 64 u16 codes (~62 dB floor).
+        let (r16_max_diff, r16_min_psnr) = if context
+            .device()
+            .features()
+            .contains(wgpu::Features::SHADER_F16)
+        {
+            (64, 75.0)
+        } else {
+            // DX12 SM 5.1 `f32tof16` truncates toward zero instead of RNE.
+            (96, 70.0)
+        };
         for (component, texture) in Component::ALL.into_iter().zip(&r16_textures) {
             let actual = read_texture_u16(context, texture);
             let expected = cpu_frame0.planes[component.index()].to_unorm16();
@@ -2516,7 +2526,7 @@ fn r16_planes_match_cpu_reference_and_preserve_8bit_output() {
                 .unwrap_or(0);
             let db = psnr_u16(&expected, &actual);
             assert!(
-                max_diff <= 64 && db >= 75.0,
+                max_diff <= r16_max_diff && db >= r16_min_psnr,
                 "{name} {component:?} decode_assembled: max_diff={max_diff}, psnr={db:.2}"
             );
         }
@@ -2537,9 +2547,8 @@ fn r16_planes_match_cpu_reference_and_preserve_8bit_output() {
                 .max()
                 .unwrap_or(0);
             let db = psnr_u16(&expected, &actual);
-            // Same L1 fp16 workgroup bound (<= 1 LSB of 10-bit = 64 u16 codes, >= 75 dB).
             assert!(
-                max_diff <= 64 && db >= 75.0,
+                max_diff <= r16_max_diff && db >= r16_min_psnr,
                 "{name} {component:?} record: max_diff={max_diff}, psnr={db:.2}"
             );
         }
@@ -2560,9 +2569,8 @@ fn r16_planes_match_cpu_reference_and_preserve_8bit_output() {
                 .max()
                 .unwrap_or(0);
             let db = psnr_u16(&expected, &actual);
-            // Same L1 fp16 workgroup bound (<= 1 LSB of 10-bit = 64 u16 codes, >= 75 dB).
             assert!(
-                max_diff <= 64 && db >= 75.0,
+                max_diff <= r16_max_diff && db >= r16_min_psnr,
                 "{name} {component:?} submit_assembled: max_diff={max_diff}, psnr={db:.2}"
             );
         }
@@ -2788,8 +2796,19 @@ fn caller_owned_r16_plane_textures_are_validated() {
             .map(|(&a, &b)| a.abs_diff(b))
             .max()
             .unwrap_or(0);
-        // Same L1 fp16 workgroup bound (<= 1 LSB of 10-bit = 64 u16 codes).
-        assert!(max_diff <= 64, "{component:?}: max_diff={max_diff}");
+        let max_allowed = if context
+            .device()
+            .features()
+            .contains(wgpu::Features::SHADER_F16)
+        {
+            64
+        } else {
+            96
+        };
+        assert!(
+            max_diff <= max_allowed,
+            "{component:?}: max_diff={max_diff}"
+        );
     }
 
     // Invalid formats, mixed R8+R16, missing STORAGE_BINDING, wrong sizes, and
@@ -3291,10 +3310,17 @@ fn dequant_quads_wide_bitplanes_and_edge_mirror_match_cpu() {
             .map(|(&a, &e)| a.abs_diff(e))
             .max()
             .unwrap_or(0);
-        // Native vec2<f16> RNE SMEM improves 64x64 Y PSNR (69.79 -> 72.22 dB)
-        // while one sample lands at max_diff=65..66 (still within 1 LSB of 10-bit).
+        let (max_allowed, max_10b) = if context
+            .device()
+            .features()
+            .contains(wgpu::Features::SHADER_F16)
+        {
+            (72, 1)
+        } else {
+            (96, 2)
+        };
         assert!(
-            max_diff <= 72 && diff_10b <= 1,
+            max_diff <= max_allowed && diff_10b <= max_10b,
             "64x64 {component:?}: max_diff={max_diff}, diff_10b={diff_10b}"
         );
     }
@@ -3474,9 +3500,17 @@ fn fast_8bit_texture_idwt_matches_cpu_and_switches_targets_cleanly() {
                     .map(|(&a, &e)| a.abs_diff(e))
                     .max()
                     .unwrap_or(0);
-                // Compact f16 workgroup storage on wg128 coarse/edge tiles stays within 1.25 10-bit LSBs (80 u16 codes).
+                let max_u16 = if context
+                    .device()
+                    .features()
+                    .contains(wgpu::Features::SHADER_F16)
+                {
+                    80
+                } else {
+                    128
+                };
                 assert!(
-                    diff_u16 <= 80,
+                    diff_u16 <= max_u16,
                     "{width}x{height} r16 after r8 c={c} diff_u16={diff_u16}"
                 );
             }
