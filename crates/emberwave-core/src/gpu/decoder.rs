@@ -5276,8 +5276,11 @@ mod tests {
 
         let even = Decoder::new(context, 64, 64, ChromaSubsampling::Yuv420).expect("64x64");
         assert_eq!(even.texture_idwt, !context.supports_f16());
-        let odd = Decoder::new(context, 160, 128, ChromaSubsampling::Yuv420).expect("160x128");
-        assert!(!odd.texture_idwt);
+        let odd_l4 = Decoder::new(context, 160, 128, ChromaSubsampling::Yuv420).expect("160x128");
+        assert_eq!(odd_l4.texture_idwt, !context.supports_f16());
+        let phone =
+            Decoder::new(context, 2400, 1080, ChromaSubsampling::Yuv420).expect("2400x1080");
+        assert_eq!(phone.texture_idwt, !context.supports_f16());
         // 4K bands are even and the atlas fits a normal device limit.
         let _large =
             Decoder::new(context, 3840, 2160, ChromaSubsampling::Yuv420).expect("3840x2160");

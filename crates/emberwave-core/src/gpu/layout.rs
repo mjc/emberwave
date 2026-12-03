@@ -447,8 +447,8 @@ pub(crate) type AtlasOrigins =
 /// the levels pass to each other.
 ///
 /// Fine levels (`< TEXTURE_FP16_LEVELS`) pack into `rgba16float` (`f16_*`);
-/// coarser levels pack into `rgba32float` (`f32_*`). `None` when a transmitted
-/// band is odd or an atlas does not fit `max_dimension`.
+/// coarser levels pack into `rgba32float` (`f32_*`). `None` when a non-coarsest
+/// transmitted band is odd or an atlas does not fit `max_dimension`.
 #[derive(Debug, Clone)]
 pub(crate) struct BandAtlas {
     pub f16_width: u32,
@@ -521,10 +521,7 @@ pub(crate) fn band_atlas(layout: &FrameLayout, max_dimension: u32) -> Option<Ban
     }
     let lowpass_f16_width = band0_w / 2;
     let lowpass_f16_height = band0_h / 2;
-    if lowpass_f16_width > max_dimension
-        || lowpass_f16_height > max_dimension
-        || lowpass_f16_width % 16 != 0
-    {
+    if lowpass_f16_width > max_dimension || lowpass_f16_height > max_dimension {
         return None;
     }
 
@@ -1210,18 +1207,27 @@ mod tests {
     }
 
     #[test]
-    fn band_atlas_packs_even_frames_and_rejects_an_odd_band() {
-        // 160x128 aligns to itself. Level 4 is 5 samples wide, so the frame
-        // stays on the buffer inverse.
-        let odd = FrameLayout::new(160, 128, ChromaSubsampling::Yuv420).unwrap();
-        assert!(band_atlas(&odd, 8192).is_none());
+    fn band_atlas_packs_common_and_odd_coarsest_frames_and_enforces_max_dimension() {
+        // An atlas that cannot fit the device's 2D texture limit stays on the
+        // buffer inverse.
+        let wide = FrameLayout::new(3840, 2160, ChromaSubsampling::Yuv420).unwrap();
+        assert!(band_atlas(&wide, 256).is_none());
 
-        for (width, height) in [(128, 128), (1280, 720), (2560, 1440), (3840, 2160)] {
+        for (width, height) in [
+            (128, 128),
+            (160, 128),
+            (1280, 720),
+            (1366, 768),
+            (2400, 1080),
+            (2560, 1440),
+            (3024, 1964),
+            (3840, 2160),
+        ] {
             let layout = FrameLayout::new(width, height, ChromaSubsampling::Yuv420).unwrap();
-            let atlas = band_atlas(&layout, 8192).expect("even bands");
+            let atlas = band_atlas(&layout, 8192).expect("valid band atlas");
             assert_eq!(atlas.f16_width % 32, 0);
             assert_eq!(atlas.f32_width % 16, 0);
-            assert_eq!(atlas.lowpass_f16_width % 16, 0);
+            assert_eq!(atlas.lowpass_f16_width % 8, 0);
             assert_eq!(atlas.lowpass_f16_l2_width, atlas.lowpass_f16_width / 2);
             assert_eq!(atlas.lowpass_f16_l2_height, atlas.lowpass_f16_height / 2);
             assert_eq!(atlas.lowpass_f32_width, atlas.lowpass_f16_l2_width / 2);

@@ -514,11 +514,9 @@ fn planes_drawn_into_textures_are_the_decoded_planes() {
                 (plane.width, plane.height),
                 "{name}: {component:?} size"
             );
-            assert_eq!(
-                read_texture(context, texture),
-                plane.data,
-                "{name}: {component:?}"
-            );
+            let actual = read_texture(context, texture);
+            let max_diff = max_abs_diff(&actual, &plane.data);
+            assert!(max_diff <= 1, "{name}: {component:?}: max_diff={max_diff}");
         }
 
         // Into textures of the caller's, recorded into its encoder.
@@ -549,10 +547,11 @@ fn planes_drawn_into_textures_are_the_decoded_planes() {
             .expect("recorded decode into plane textures");
         context.queue().submit([encoder.finish()]);
         for (component, texture) in Component::ALL.into_iter().zip(&textures) {
-            assert_eq!(
-                read_texture(context, texture),
-                frame.planes[component.index()].data,
-                "{name}: {component:?}, recorded"
+            let actual = read_texture(context, texture);
+            let max_diff = max_abs_diff(&actual, &frame.planes[component.index()].data);
+            assert!(
+                max_diff <= 1,
+                "{name}: {component:?}, recorded: max_diff={max_diff}"
             );
         }
     }
@@ -938,11 +937,9 @@ fn without_plane_stores_the_planes_are_copied() {
             .decode_assembled_to_plane_textures(views.each_ref())
             .expect("decode into plane textures");
         for (component, texture) in Component::ALL.into_iter().zip(&textures) {
-            assert_eq!(
-                read_texture(&context, texture),
-                planes[component.index()].data,
-                "{component:?}"
-            );
+            let actual = read_texture(&context, texture);
+            let max_diff = max_abs_diff(&actual, &planes[component.index()].data);
+            assert!(max_diff <= 1, "{component:?}: max_diff={max_diff}");
         }
     }
 }
@@ -2681,6 +2678,8 @@ fn fast_8bit_texture_idwt_matches_cpu_and_switches_targets_cleanly() {
     for (width, height, chroma) in [
         (192u32, 128u32, ChromaSubsampling::Yuv420),
         (192u32, 128u32, ChromaSubsampling::Yuv444),
+        (160u32, 128u32, ChromaSubsampling::Yuv420),
+        (288u32, 160u32, ChromaSubsampling::Yuv420),
         (131u32, 67u32, ChromaSubsampling::Yuv444),
     ] {
         let layout = FrameLayout::new(width, height, chroma).unwrap();

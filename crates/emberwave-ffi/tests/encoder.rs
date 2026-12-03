@@ -9,10 +9,11 @@ use std::path::PathBuf;
 use std::ptr;
 
 use emberwave_core::bitstream::{
-    ChromaSiting, ChromaSubsampling, ColorPrimaries, Component, FrameLayout, Header, Pwv1File,
-    TransferFunction, YcbcrRange, YcbcrTransform,
+    ChromaSiting, ChromaSubsampling, ColorPrimaries, Component, FrameAssembler, FrameLayout,
+    Header, Pwv1File, TransferFunction, YcbcrRange, YcbcrTransform,
 };
 use emberwave_core::color::{ColorMatrix, ColorParams, RgbOrder, rgb_to_ycbcr8};
+use emberwave_core::cpu;
 use emberwave_core::encode::{self, Signalling};
 use emberwave_core::gpu::{Encoder, GpuContext, GpuOptions};
 use emberwave_ffi::*;
@@ -821,7 +822,36 @@ fn planes_a_decode_left_in_textures_encode_as_the_same_planes_in_memory() {
             6_000,
         );
         assert_eq!(status, EmberwaveStatus::Ok, "{}", last_error());
-        assert!(frame == expected, "{width}x{height} {chroma:?}");
+        // Plane textures use the split-precision texture inverse (<= 1 LSB from
+        // the FP32 CPU-memory decode), so compare the re-encoded pictures rather
+        // than raw packet bytes.
+        let decode_cpu = |bytes: &[u8]| {
+            let mut assembler = FrameAssembler::new(layout.clone());
+            assembler.push_packet(bytes).expect("assembled");
+            cpu::decode_frame(&assembler.frame()).expect("cpu decode")
+        };
+        let from_tex_decoded = decode_cpu(&frame);
+        let from_mem_decoded = decode_cpu(&expected);
+        for component in Component::ALL {
+            let a = from_tex_decoded.planes[component.index()].to_unorm8();
+            let b = from_mem_decoded.planes[component.index()].to_unorm8();
+            let max_diff = a
+                .iter()
+                .zip(&b)
+                .map(|(&x, &y)| x.abs_diff(y))
+                .max()
+                .unwrap_or(0);
+            let sum_diff: u64 = a
+                .iter()
+                .zip(&b)
+                .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+                .sum();
+            let mean_diff = sum_diff as f64 / a.len().max(1) as f64;
+            assert!(
+                max_diff <= 4 && mean_diff < 1.0,
+                "{width}x{height} {chroma:?} {component:?}: max_diff={max_diff} mean_diff={mean_diff:.3}"
+            );
+        }
 
         // A budget too small, as from CPU memory.
         let (status, _, size) =
