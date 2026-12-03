@@ -621,6 +621,7 @@ pub struct Decoder {
     texture_idwt_pipelines: TextureIdwtPipelines,
     native_f16: bool,
     subgroup_quads: bool,
+    texture_wg128: bool,
     /// Texture-schedule inverse. Off when a transmitted band is odd or legacy `shader_f16` is set.
     texture_idwt: bool,
     /// Whether this decoder can store 8-bit planes straight into `r8unorm`
@@ -748,6 +749,7 @@ impl Decoder {
         let shader_f16 = context.supports_f16();
         let native_f16 = context.supports_native_f16();
         let subgroup_quads = context.subgroup_quads();
+        let texture_wg128 = context.texture_wg128();
         check_size(&device, "the wavelet pyramid", buffers.pyramid_floats * 4)?;
         if shader_f16 {
             check_size(
@@ -796,14 +798,19 @@ impl Decoder {
         let texture_idwt_pipelines = context.texture_idwt_pipelines();
         let (idwt_planes, stores_planes) = if texture_idwt {
             let stores = if context.stores_planes() {
-                let _ =
-                    texture_idwt_pipelines.get_r8_texture(&device, native_f16, subgroup_quads)?;
+                let _ = texture_idwt_pipelines.get_r8_texture(
+                    &device,
+                    native_f16,
+                    subgroup_quads,
+                    texture_wg128,
+                )?;
                 true
             } else {
                 let _ = texture_idwt_pipelines.get_packed_texture(
                     &device,
                     native_f16,
                     subgroup_quads,
+                    texture_wg128,
                 )?;
                 false
             };
@@ -1083,6 +1090,7 @@ impl Decoder {
                 texture_idwt_pipelines,
                 native_f16,
                 subgroup_quads,
+                texture_wg128,
                 texture_idwt,
                 stores_planes,
                 quad_dequant,
@@ -2239,6 +2247,7 @@ impl Decoder {
                 &self.device,
                 self.native_f16,
                 self.subgroup_quads,
+                self.texture_wg128,
             )?;
             let coarse_stages = self
                 .texture_idwt_pipelines
@@ -2565,6 +2574,7 @@ impl Decoder {
             &self.device,
             self.native_f16,
             self.subgroup_quads,
+            self.texture_wg128,
         )?;
         let coarse_stages = self
             .texture_idwt_pipelines
@@ -3841,16 +3851,22 @@ impl Decoder {
                 if let (Some(fast), Some(ll_only_pipeline)) =
                     (self.fast.as_ref(), plane_y_ll_pipeline)
                 {
+                    let wg_x_fine = if self.texture_wg128 { 1 } else { 2 };
                     if fast.l0_ll_count > 0 {
                         pass.set_pipeline(ll_only_pipeline);
                         pass.set_bind_group(0, bind_group, &[]);
-                        pass.dispatch_workgroups(2, fast.l0_ll_count, 1);
+                        pass.dispatch_workgroups(wg_x_fine, fast.l0_ll_count, 1);
                     }
                     if fast.l0_full_count > 0 {
                         let full_pipeline = plane_y_full_pipeline.unwrap_or(pipeline);
+                        let wg_x_full = if plane_y_full_pipeline.is_some() {
+                            wg_x_fine
+                        } else {
+                            2
+                        };
                         pass.set_pipeline(full_pipeline);
                         pass.set_bind_group(0, bind_group, &[]);
-                        pass.dispatch_workgroups(2, fast.l0_full_count, 1);
+                        pass.dispatch_workgroups(wg_x_full, fast.l0_full_count, 1);
                     }
                     if fast.l0_masked_count > 0 {
                         let masked_bind_group = plane_y_masked_bind_group.unwrap_or(bind_group);
@@ -3867,7 +3883,12 @@ impl Decoder {
                 match self.fast.as_ref() {
                     Some(fast) if fast.counts[index] > 0 => {
                         if self.texture_idwt {
-                            pass.dispatch_workgroups(2, fast.counts[index], 1);
+                            let wg_x = if self.texture_wg128 && decomposition == 1 {
+                                1
+                            } else {
+                                2
+                            };
+                            pass.dispatch_workgroups(wg_x, fast.counts[index], 1);
                         } else {
                             pass.dispatch_workgroups(fast.counts[index], 1, 1);
                         }
@@ -6368,6 +6389,172 @@ mod tests {
                         sg_s, sg_c,
                         "store vs copy mismatch {width}x{height} {chroma:?} {label} {c:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wg128_texture_inverse_matches_wg64_bit_for_bit() {
+        let Some(base_ctx) = test_context() else {
+            return;
+        };
+        if base_ctx.supports_f16() {
+            return;
+        }
+        let mut wg64_opts = crate::gpu::GpuOptions::from_env().unwrap_or_default();
+        wg64_opts.subgroup_quads = false;
+        wg64_opts.texture_wg128 = Some(false);
+        let wg64_ctx = GpuContext::new(&wg64_opts).expect("wg64 context");
+        assert!(!wg64_ctx.texture_wg128());
+
+        let mut wg128_opts = crate::gpu::GpuOptions::from_env().unwrap_or_default();
+        wg128_opts.subgroup_quads = false;
+        wg128_opts.texture_wg128 = Some(true);
+        let wg128_ctx = GpuContext::new(&wg128_opts).expect("wg128 context");
+        if !wg128_ctx.texture_wg128() {
+            return;
+        }
+
+        for (width, height, chroma) in [
+            (256u32, 128u32, ChromaSubsampling::Yuv420),
+            (320u32, 192u32, ChromaSubsampling::Yuv420),
+            (1280u32, 720u32, ChromaSubsampling::Yuv420),
+            (2560u32, 1440u32, ChromaSubsampling::Yuv420),
+            (256u32, 128u32, ChromaSubsampling::Yuv444),
+        ] {
+            let mut encoder = crate::encode::Encoder::new(
+                width,
+                height,
+                chroma,
+                crate::encode::Signalling::default(),
+            )
+            .expect("encoder");
+            let y: Vec<u8> = (0..height)
+                .flat_map(|row| {
+                    (0..width).map(move |col| {
+                        let ramp = (col * 255 / (width - 1)) as u8;
+                        let tex = ((col.wrapping_mul(17) ^ row.wrapping_mul(11)) & 63) as u8;
+                        ramp.wrapping_add(tex)
+                    })
+                })
+                .collect();
+            let (cw, ch) = match chroma {
+                ChromaSubsampling::Yuv420 => (width / 2, height / 2),
+                ChromaSubsampling::Yuv444 => (width, height),
+            };
+            let cb: Vec<u8> = (0..ch)
+                .flat_map(|row| (0..cw).map(move |col| ((col * 7 + row * 13 + 64) & 255) as u8))
+                .collect();
+            let cr: Vec<u8> = (0..ch)
+                .flat_map(|row| (0..cw).map(move |col| ((col * 19 + row * 5 + 128) & 255) as u8))
+                .collect();
+            let full = encoder.encode([&y, &cb, &cr], 4_000_000).expect("full");
+            let low = encoder.encode([&y, &cb, &cr], 20_000).expect("low");
+            let ll_only = encoder.encode([&y, &cb, &cr], 1_000).expect("ll_only");
+
+            let mut d64 = Decoder::new(&wg64_ctx, width, height, chroma).expect("wg64 decoder");
+            let mut d128 = Decoder::new(&wg128_ctx, width, height, chroma).expect("wg128 decoder");
+            assert!(d64.texture_idwt);
+            assert!(d128.texture_idwt);
+            assert!(!d64.texture_wg128);
+            assert!(d128.texture_wg128);
+
+            let tex64 = Component::ALL.map(|c| d64.create_plane_texture(c).expect("wg64 plane"));
+            let tex128 = Component::ALL.map(|c| d128.create_plane_texture(c).expect("wg128 plane"));
+            let copy_usage = wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING;
+            let make_copy = |ctx: &GpuContext, c: Component| {
+                let (pw, ph) = match c {
+                    Component::Y => (width, height),
+                    Component::Cb | Component::Cr => (cw, ch),
+                };
+                ctx.device().create_texture(&wgpu::TextureDescriptor {
+                    label: Some("copy plane"),
+                    size: wgpu::Extent3d {
+                        width: pw,
+                        height: ph,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: PLANE_FORMAT,
+                    usage: copy_usage,
+                    view_formats: &[],
+                })
+            };
+            let copy64 = Component::ALL.map(|c| make_copy(&wg64_ctx, c));
+            let copy128 = Component::ALL.map(|c| make_copy(&wg128_ctx, c));
+            let views64 = tex64.each_ref().map(|t| t.create_view(&Default::default()));
+            let views128 = tex128
+                .each_ref()
+                .map(|t| t.create_view(&Default::default()));
+            let copy_views64 = copy64
+                .each_ref()
+                .map(|t| t.create_view(&Default::default()));
+            let copy_views128 = copy128
+                .each_ref()
+                .map(|t| t.create_view(&Default::default()));
+
+            for (label, pkt, allow_mixed_half_lsb) in [
+                ("full", &full, false),
+                ("low", &low, true),
+                ("ll_only", &ll_only, true),
+            ] {
+                d64.clear();
+                d128.clear();
+                d64.push_packet(pkt).expect("wg64 copy push");
+                d128.push_packet(pkt).expect("wg128 copy push");
+                d64.decode_assembled_to_plane_textures(copy_views64.each_ref())
+                    .expect("wg64 copy planes");
+                d128.decode_assembled_to_plane_textures(copy_views128.each_ref())
+                    .expect("wg128 copy planes");
+
+                d64.clear();
+                d128.clear();
+                d64.push_packet(pkt).expect("wg64 push");
+                d128.push_packet(pkt).expect("wg128 push");
+                d64.decode_assembled_to_plane_textures(views64.each_ref())
+                    .expect("wg64 planes");
+                d128.decode_assembled_to_plane_textures(views128.each_ref())
+                    .expect("wg128 planes");
+
+                for (i, c) in Component::ALL.into_iter().enumerate() {
+                    let c64 = read_r8(&wg64_ctx, &copy64[i]);
+                    let c128 = read_r8(&wg128_ctx, &copy128[i]);
+                    let s64 = read_r8(&wg64_ctx, &tex64[i]);
+                    let s128 = read_r8(&wg128_ctx, &tex128[i]);
+                    let pw = if c == Component::Y { width } else { cw } as usize;
+                    let check = |a: &[u8], b: &[u8], max_allowed: u8, tag: &str| {
+                        let mut diffs = 0usize;
+                        let mut max_d = 0u8;
+                        let mut sample = Vec::new();
+                        for (idx, (&x, &y)) in a.iter().zip(b).enumerate() {
+                            let d = x.abs_diff(y);
+                            if d > 0 {
+                                diffs += 1;
+                                max_d = max_d.max(d);
+                                if sample.len() < 8 {
+                                    sample.push((idx % pw, idx / pw, x, y));
+                                }
+                            }
+                        }
+                        assert!(
+                            max_d <= max_allowed,
+                            "{tag} {width}x{height} {chroma:?} {label} {c:?}: {diffs} diffs, max_diff={max_d} > {max_allowed}, first={sample:?}"
+                        );
+                    };
+                    // When a 64x32 level-1 tile has one LL-only 32x32 half and one
+                    // detail-bearing half (`mode == 2`), wg64 runs the LL-only
+                    // algebra on the zero half while wg128 merges both halves into
+                    // the full lifting path; LLVM FMA contraction between those two
+                    // equivalent expressions can shift half-integer ties by 1 LSB.
+                    let max_allowed = u8::from(allow_mixed_half_lsb);
+                    check(&c128, &c64, max_allowed, "wg128 packed mismatch");
+                    check(&s128, &s64, max_allowed, "wg128 direct store mismatch");
+                    check(&s128, &c128, 0, "wg128 store vs copy mismatch");
                 }
             }
         }

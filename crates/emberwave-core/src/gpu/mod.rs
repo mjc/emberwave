@@ -129,6 +129,26 @@ pub mod shader_sources {
         "\n",
         include_str!("shaders/idwt_plane_y_full_store.wgsl"),
     );
+    /// Merged 64x32 `@workgroup_size(128)` fine-level texture inverse shaders
+    /// for 128-wide non-subgroup GPUs (such as PowerVR). Not among [`ALL`].
+    pub const IDWT_TEX_L1_WG128: &str = include_str!("shaders/idwt_tex_l1_wg128.wgsl");
+    pub const IDWT_PLANE_Y_LL_WG128: &str = include_str!("shaders/idwt_plane_y_ll_wg128.wgsl");
+    pub const IDWT_PLANE_Y_FULL_WG128: &str = include_str!("shaders/idwt_plane_y_full_wg128.wgsl");
+    pub const IDWT_TEX_L1_WG128_R8: &str = concat!(
+        include_str!("shaders/idwt_tex_l1_wg128.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_tex_l1_wg128_store.wgsl"),
+    );
+    pub const IDWT_PLANE_Y_LL_WG128_R8: &str = concat!(
+        include_str!("shaders/idwt_plane_y_ll_wg128.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_plane_y_ll_wg128_store.wgsl"),
+    );
+    pub const IDWT_PLANE_Y_FULL_WG128_R8: &str = concat!(
+        include_str!("shaders/idwt_plane_y_full_wg128.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_plane_y_full_wg128_store.wgsl"),
+    );
     /// Full-precision coarse-level counterpart (levels >= 2) with rgba32float
     /// storage and f32 workgroup memory. Not among [`ALL`].
     pub const IDWT_SUBGROUP_TEX_F32: &str = include_str!("shaders/idwt_subgroup_tex_f32.wgsl");
@@ -175,6 +195,13 @@ pub mod shader_sources {
     #[doc(hidden)]
     pub fn texture_shader_with_native_f16(source: &str, count: usize) -> String {
         super::pipelines::texture_shader_with_native_f16(source, count)
+    }
+
+    /// Rewrites a merged 128-thread fine-level texture inverse shader to store
+    /// workgroup pairs as native `vec2<f16>` with `enable f16;`.
+    #[doc(hidden)]
+    pub fn texture_shader_wg128_with_native_f16(source: &str, count: usize) -> String {
+        super::pipelines::texture_shader_wg128_with_native_f16(source, count)
     }
 
     /// Rewrites a texture inverse shader to drop `subgroupShuffleXor` and write

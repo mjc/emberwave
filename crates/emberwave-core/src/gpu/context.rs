@@ -62,6 +62,12 @@ pub struct GpuOptions {
     /// non-subgroup texture path. Ignored with `strict_webgpu`.
     #[doc(hidden)]
     pub subgroup_quads: bool,
+    /// Override selection of merged 64x32 `@workgroup_size(128)` fine-level
+    /// texture inverse shaders (`EMBERWAVE_TEXTURE_WG128=0|1`). `None` enables
+    /// them automatically on Imagination PowerVR adapters without subgroups.
+    /// Ignored with `strict_webgpu`.
+    #[doc(hidden)]
+    pub texture_wg128: Option<bool>,
 }
 
 impl GpuOptions {
@@ -77,6 +83,7 @@ impl GpuOptions {
             shared_uploads: true,
             shader_f16: false,
             subgroup_quads: true,
+            texture_wg128: None,
         }
     }
 
@@ -99,6 +106,10 @@ impl GpuOptions {
         if let Some(value) = std::env::var_os("EMBERWAVE_SUBGROUP_QUADS") {
             let value = value.to_string_lossy();
             options.subgroup_quads = value != "0" && !value.eq_ignore_ascii_case("false");
+        }
+        if let Some(value) = std::env::var_os("EMBERWAVE_TEXTURE_WG128") {
+            let value = value.to_string_lossy();
+            options.texture_wg128 = Some(value != "0" && !value.eq_ignore_ascii_case("false"));
         }
         Ok(options)
     }
@@ -183,6 +194,9 @@ pub struct GpuContext {
     /// Whether the fast inverse may shuffle inside groups of four lanes.
     /// True when the reported subgroup sizes are multiples of 4.
     subgroup_quads: bool,
+    /// Whether the fine-level texture inverse uses merged 64x32
+    /// `@workgroup_size(128)` shaders (auto-enabled on PowerVR without subgroups).
+    texture_wg128: bool,
     /// Built on first use, shared by every clone of the context: the
     /// decoder's and the encoder's, so that neither compiles the other's.
     pipelines: Arc<Mutex<Option<Arc<Pipelines>>>>,
@@ -264,6 +278,11 @@ impl GpuContext {
             .await?;
         let mut context = Self::from_device(adapter, device, queue);
         context.shader_f16 = options.shader_f16 && context.native_f16;
+        if options.strict_webgpu {
+            context.texture_wg128 = false;
+        } else if let Some(enabled) = options.texture_wg128 {
+            context.texture_wg128 = enabled && supports_texture_wg128(&context.device);
+        }
         Ok(context)
     }
 
@@ -389,6 +408,7 @@ impl GpuContext {
                 subgroup_info.subgroup_min_size,
                 subgroup_info.subgroup_max_size,
             );
+        let texture_wg128 = texture_wg128_default(&adapter, &device, subgroup_quads);
 
         // A lost device stays lost. Errors of a lost device do not reach the
         // error scopes, so the decoders check this record before and after
@@ -421,6 +441,7 @@ impl GpuContext {
             shader_f16,
             native_f16,
             subgroup_quads,
+            texture_wg128,
             pipelines: Arc::default(),
             idwt_planes: Arc::default(),
             encoder_pipelines: Arc::default(),
@@ -545,6 +566,12 @@ impl GpuContext {
         self.subgroup_quads
     }
 
+    /// Whether fine-level texture inverse stages use merged 64x32
+    /// `@workgroup_size(128)` shaders.
+    pub(crate) fn texture_wg128(&self) -> bool {
+        self.texture_wg128
+    }
+
     /// The decoder's compute pipelines, compiled the first time they are
     /// asked for.
     pub(crate) fn pipelines(&self) -> Result<Arc<Pipelines>, GpuError> {
@@ -614,9 +641,10 @@ impl TextureIdwtPipelines {
         device: &wgpu::Device,
         shader_f16: bool,
         subgroup_quads: bool,
+        texture_wg128: bool,
     ) -> Result<Arc<TextureStages>, GpuError> {
         cached(&self.r8_texture, || {
-            idwt_texture_stages(device, shader_f16, subgroup_quads)
+            idwt_texture_stages(device, shader_f16, subgroup_quads, texture_wg128)
         })
     }
 
@@ -626,9 +654,10 @@ impl TextureIdwtPipelines {
         device: &wgpu::Device,
         shader_f16: bool,
         subgroup_quads: bool,
+        texture_wg128: bool,
     ) -> Result<Arc<PackedTextureStages>, GpuError> {
         cached(&self.packed_texture, || {
-            idwt_packed_texture_stages(device, shader_f16, subgroup_quads)
+            idwt_packed_texture_stages(device, shader_f16, subgroup_quads, texture_wg128)
         })
     }
 
@@ -641,6 +670,28 @@ impl TextureIdwtPipelines {
             idwt_texture_coarse_stages(device, subgroup_quads)
         })
     }
+}
+
+/// PCI/Khronos vendor ID for Imagination Technologies (PowerVR).
+const VENDOR_IMAGINATION: u32 = 0x1010;
+const TEXTURE_WG128_MIN_SHARED_BYTES: u32 = 6_144;
+const TEXTURE_WG128_MIN_INVOCATIONS: u32 = 128;
+
+fn supports_texture_wg128(device: &wgpu::Device) -> bool {
+    let limits = device.limits();
+    limits.max_compute_workgroup_storage_size >= TEXTURE_WG128_MIN_SHARED_BYTES
+        && limits.max_compute_invocations_per_workgroup >= TEXTURE_WG128_MIN_INVOCATIONS
+        && limits.max_compute_workgroup_size_x >= TEXTURE_WG128_MIN_INVOCATIONS
+}
+
+fn texture_wg128_default(
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    subgroup_quads: bool,
+) -> bool {
+    adapter.get_info().vendor == VENDOR_IMAGINATION
+        && !subgroup_quads
+        && supports_texture_wg128(device)
 }
 
 /// Groups of four lanes stay in one subgroup when the reported sizes are
@@ -688,16 +739,18 @@ impl RgbPipelines {
 
 /// Whether the decoders can store the planes into textures on `adapter`, once
 /// its device has the adapter's own format features: on Metal and Vulkan
-/// adapters whose GPUs write 8-bit storage textures (decision D52). DX12/WARP
-/// keeps copies.
+/// adapters whose GPUs write 8-bit storage textures efficiently (decision D52).
+/// DX12/WARP and Imagination PowerVR (where 16 scalar 1-byte `textureStore`s
+/// per thread are ~25% slower than 4 coalesced `u32` buffer writes plus
+/// `vkCmdCopyBufferToImage`) keep copies.
 fn stores_planes(adapter: &wgpu::Adapter) -> bool {
+    let info = adapter.get_info();
     let format = adapter.get_texture_format_features(PLANE_FORMAT);
-    matches!(
-        adapter.get_info().backend,
-        wgpu::Backend::Metal | wgpu::Backend::Vulkan
-    ) && adapter
-        .features()
-        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    matches!(info.backend, wgpu::Backend::Metal | wgpu::Backend::Vulkan)
+        && info.vendor != VENDOR_IMAGINATION
+        && adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
         && format
             .allowed_usages
             .contains(wgpu::TextureUsages::STORAGE_BINDING)

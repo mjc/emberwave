@@ -902,3 +902,152 @@ fn the_portable_non_subgroup_texture_shaders_validate() {
         );
     }
 }
+
+#[test]
+fn the_wg128_texture_shaders_validate_without_subgroups() {
+    let f16_in_f32 = Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+    let f16_native = Capabilities::SHADER_FLOAT16 | Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+
+    for (name, source, caps, expected_wg_bytes, expected_entries) in [
+        (
+            "idwt_tex_l1_wg128",
+            shader_sources::IDWT_TEX_L1_WG128.to_owned(),
+            f16_in_f32,
+            5904u32,
+            &["main_packed", "main_ll_out"][..],
+        ),
+        (
+            "idwt_tex_l1_wg128_f16",
+            shader_sources::texture_shader_wg128_with_native_f16(
+                shader_sources::IDWT_TEX_L1_WG128,
+                1476,
+            ),
+            f16_native,
+            5904u32,
+            &["main_packed", "main_ll_out"][..],
+        ),
+        (
+            "idwt_tex_l1_wg128_r8",
+            shader_sources::IDWT_TEX_L1_WG128_R8.to_owned(),
+            f16_in_f32,
+            5904u32,
+            &["main_packed", "main_ll_out", "main"][..],
+        ),
+        (
+            "idwt_tex_l1_wg128_r8_f16",
+            shader_sources::texture_shader_wg128_with_native_f16(
+                shader_sources::IDWT_TEX_L1_WG128_R8,
+                1476,
+            ),
+            f16_native,
+            5904u32,
+            &["main_packed", "main_ll_out", "main"][..],
+        ),
+        (
+            "idwt_plane_y_ll_wg128",
+            shader_sources::IDWT_PLANE_Y_LL_WG128.to_owned(),
+            f16_in_f32,
+            3024u32,
+            &["main_packed"][..],
+        ),
+        (
+            "idwt_plane_y_ll_wg128_f16",
+            shader_sources::texture_shader_wg128_with_native_f16(
+                shader_sources::IDWT_PLANE_Y_LL_WG128,
+                756,
+            ),
+            f16_native,
+            3024u32,
+            &["main_packed"][..],
+        ),
+        (
+            "idwt_plane_y_ll_wg128_r8",
+            shader_sources::IDWT_PLANE_Y_LL_WG128_R8.to_owned(),
+            f16_in_f32,
+            3024u32,
+            &["main_packed", "main"][..],
+        ),
+        (
+            "idwt_plane_y_ll_wg128_r8_f16",
+            shader_sources::texture_shader_wg128_with_native_f16(
+                shader_sources::IDWT_PLANE_Y_LL_WG128_R8,
+                756,
+            ),
+            f16_native,
+            3024u32,
+            &["main_packed", "main"][..],
+        ),
+        (
+            "idwt_plane_y_full_wg128",
+            shader_sources::IDWT_PLANE_Y_FULL_WG128.to_owned(),
+            f16_in_f32,
+            5904u32,
+            &["main_packed"][..],
+        ),
+        (
+            "idwt_plane_y_full_wg128_f16",
+            shader_sources::texture_shader_wg128_with_native_f16(
+                shader_sources::IDWT_PLANE_Y_FULL_WG128,
+                1476,
+            ),
+            f16_native,
+            5904u32,
+            &["main_packed"][..],
+        ),
+        (
+            "idwt_plane_y_full_wg128_r8",
+            shader_sources::IDWT_PLANE_Y_FULL_WG128_R8.to_owned(),
+            f16_in_f32,
+            5904u32,
+            &["main_packed", "main"][..],
+        ),
+        (
+            "idwt_plane_y_full_wg128_r8_f16",
+            shader_sources::texture_shader_wg128_with_native_f16(
+                shader_sources::IDWT_PLANE_Y_FULL_WG128_R8,
+                1476,
+            ),
+            f16_native,
+            5904u32,
+            &["main_packed", "main"][..],
+        ),
+    ] {
+        assert!(
+            !source
+                .lines()
+                .any(|line| line.split("//").next().unwrap_or("").contains("subgroup")),
+            "{name} must not contain subgroup tokens"
+        );
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{name} does not parse:\n{}", e.emit_to_string(&source)));
+        Validator::new(ValidationFlags::all(), caps)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} does not validate: {e:?}"));
+
+        let found_entries: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(found_entries, expected_entries, "{name}");
+        for entry in &module.entry_points {
+            assert_eq!(entry.workgroup_size, [128, 1, 1], "{name}::{}", entry.name);
+        }
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).expect("layout");
+        let workgroup: Vec<(String, u32)> = module
+            .global_variables
+            .iter()
+            .filter(|(_, variable)| variable.space == naga::AddressSpace::WorkGroup)
+            .map(|(_, variable)| {
+                let var_name = variable.name.clone().unwrap_or_default();
+                (var_name, layouter[variable.ty].size)
+            })
+            .collect();
+        assert_eq!(
+            workgroup,
+            [("shared_block".to_owned(), expected_wg_bytes)],
+            "{name}"
+        );
+    }
+}

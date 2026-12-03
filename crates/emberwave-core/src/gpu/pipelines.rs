@@ -220,6 +220,47 @@ pub(crate) fn texture_shader_with_native_f16(source: &str, count: usize) -> Stri
     rewritten
 }
 
+/// Rewrites `shared_block` and its `load_in`/`store_in`/`load_out`/`store_out`
+/// accessors in a merged 128-thread fine-level texture iDWT shader from
+/// `array<u32, count>` (`pack2x16float`/`unpack2x16float`) to native
+/// `array<vec2<f16>, count>` with `enable f16;`.
+pub(crate) fn texture_shader_wg128_with_native_f16(source: &str, count: usize) -> String {
+    let from = format!(
+        "var<workgroup> shared_block: array<u32, {count}>;\n\n\
+         fn load_in(row: u32, col: u32) -> vec2<f32> {{\n\
+         \x20   return unpack2x16float(shared_block[row * IN_STRIDE + col]);\n\
+         }}\n\n\
+         fn store_in(row: u32, col: u32, v: vec2<f32>) {{\n\
+         \x20   shared_block[row * IN_STRIDE + col] = pack2x16float(v);\n\
+         }}\n\n\
+         fn load_out(row: u32, col: u32) -> vec2<f32> {{\n\
+         \x20   return unpack2x16float(shared_block[row * OUT_STRIDE + col]);\n\
+         }}\n\n\
+         fn store_out(row: u32, col: u32, v: vec2<f32>) {{\n\
+         \x20   shared_block[row * OUT_STRIDE + col] = pack2x16float(v);\n\
+         }}"
+    );
+    let to = format!(
+        "var<workgroup> shared_block: array<vec2<f16>, {count}>;\n\n\
+         fn load_in(row: u32, col: u32) -> vec2<f32> {{\n\
+         \x20   return vec2<f32>(shared_block[row * IN_STRIDE + col]);\n\
+         }}\n\n\
+         fn store_in(row: u32, col: u32, v: vec2<f32>) {{\n\
+         \x20   shared_block[row * IN_STRIDE + col] = vec2<f16>(v);\n\
+         }}\n\n\
+         fn load_out(row: u32, col: u32) -> vec2<f32> {{\n\
+         \x20   return vec2<f32>(shared_block[row * OUT_STRIDE + col]);\n\
+         }}\n\n\
+         fn store_out(row: u32, col: u32, v: vec2<f32>) {{\n\
+         \x20   shared_block[row * OUT_STRIDE + col] = vec2<f16>(v);\n\
+         }}"
+    );
+    let body = source.replacen(&from, &to, 1);
+    let rewritten = format!("enable f16;\n{body}");
+    debug_assert_ne!(rewritten, format!("enable f16;\n{source}"));
+    rewritten
+}
+
 /// Rewrites a texture iDWT shader to drop the 4x4 `subgroupShuffleXor` output
 /// transpose and store each thread's four contiguous horizontal 2x2 quads
 /// directly. Produces bit-for-bit identical output without requiring
@@ -400,28 +441,60 @@ fn prepare_texture_shader(
     }
 }
 
+fn prepare_texture_shader_wg128(
+    source: &'static str,
+    f16_count: Option<usize>,
+) -> Cow<'static, str> {
+    match f16_count {
+        Some(count) => texture_shader_wg128_with_native_f16(source, count).into(),
+        None => source.into(),
+    }
+}
+
 pub(crate) fn idwt_texture_stages(
     device: &wgpu::Device,
     shader_f16: bool,
     subgroup_quads: bool,
+    texture_wg128: bool,
 ) -> Result<TextureStages, GpuError> {
     let tex_source =
         prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX_R8, None, subgroup_quads);
-    let l1_source = prepare_texture_shader(
-        shader_sources::IDWT_SUBGROUP_TEX_L1_R8,
-        shader_f16.then_some(820),
-        subgroup_quads,
-    );
-    let plane_y_ll_source = prepare_texture_shader(
-        shader_sources::IDWT_PLANE_Y_LL_R8,
-        shader_f16.then_some(420),
-        subgroup_quads,
-    );
-    let plane_y_full_source = prepare_texture_shader(
-        shader_sources::IDWT_PLANE_Y_FULL_R8,
-        shader_f16.then_some(820),
-        subgroup_quads,
-    );
+    let l1_source = if texture_wg128 {
+        prepare_texture_shader_wg128(
+            shader_sources::IDWT_TEX_L1_WG128_R8,
+            shader_f16.then_some(1476),
+        )
+    } else {
+        prepare_texture_shader(
+            shader_sources::IDWT_SUBGROUP_TEX_L1_R8,
+            shader_f16.then_some(820),
+            subgroup_quads,
+        )
+    };
+    let plane_y_ll_source = if texture_wg128 {
+        prepare_texture_shader_wg128(
+            shader_sources::IDWT_PLANE_Y_LL_WG128_R8,
+            shader_f16.then_some(756),
+        )
+    } else {
+        prepare_texture_shader(
+            shader_sources::IDWT_PLANE_Y_LL_R8,
+            shader_f16.then_some(420),
+            subgroup_quads,
+        )
+    };
+    let plane_y_full_source = if texture_wg128 {
+        prepare_texture_shader_wg128(
+            shader_sources::IDWT_PLANE_Y_FULL_WG128_R8,
+            shader_f16.then_some(1476),
+        )
+    } else {
+        prepare_texture_shader(
+            shader_sources::IDWT_PLANE_Y_FULL_R8,
+            shader_f16.then_some(820),
+            subgroup_quads,
+        )
+    };
     with_error_scope(device, || {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("idwt texture r8"),
@@ -520,24 +593,46 @@ pub(crate) fn idwt_packed_texture_stages(
     device: &wgpu::Device,
     shader_f16: bool,
     subgroup_quads: bool,
+    texture_wg128: bool,
 ) -> Result<PackedTextureStages, GpuError> {
     let tex_source =
         prepare_texture_shader(shader_sources::IDWT_SUBGROUP_TEX, None, subgroup_quads);
-    let l1_source = prepare_texture_shader(
-        shader_sources::IDWT_SUBGROUP_TEX_L1,
-        shader_f16.then_some(820),
-        subgroup_quads,
-    );
-    let plane_y_ll_source = prepare_texture_shader(
-        shader_sources::IDWT_PLANE_Y_LL,
-        shader_f16.then_some(420),
-        subgroup_quads,
-    );
-    let plane_y_full_source = prepare_texture_shader(
-        shader_sources::IDWT_PLANE_Y_FULL,
-        shader_f16.then_some(820),
-        subgroup_quads,
-    );
+    let l1_source = if texture_wg128 {
+        prepare_texture_shader_wg128(
+            shader_sources::IDWT_TEX_L1_WG128,
+            shader_f16.then_some(1476),
+        )
+    } else {
+        prepare_texture_shader(
+            shader_sources::IDWT_SUBGROUP_TEX_L1,
+            shader_f16.then_some(820),
+            subgroup_quads,
+        )
+    };
+    let plane_y_ll_source = if texture_wg128 {
+        prepare_texture_shader_wg128(
+            shader_sources::IDWT_PLANE_Y_LL_WG128,
+            shader_f16.then_some(756),
+        )
+    } else {
+        prepare_texture_shader(
+            shader_sources::IDWT_PLANE_Y_LL,
+            shader_f16.then_some(420),
+            subgroup_quads,
+        )
+    };
+    let plane_y_full_source = if texture_wg128 {
+        prepare_texture_shader_wg128(
+            shader_sources::IDWT_PLANE_Y_FULL_WG128,
+            shader_f16.then_some(1476),
+        )
+    } else {
+        prepare_texture_shader(
+            shader_sources::IDWT_PLANE_Y_FULL,
+            shader_f16.then_some(820),
+            subgroup_quads,
+        )
+    };
     with_error_scope(device, || {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("idwt packed texture"),
