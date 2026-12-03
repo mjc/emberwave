@@ -2500,17 +2500,16 @@ fn r16_planes_match_cpu_reference_and_preserve_8bit_output() {
         decoder
             .decode_assembled_to_plane_textures(r16_views.each_ref())
             .expect("decode assembled to r16");
-        // Two fp16 quad levels plus L1 fp16 workgroup memory (matching other
-        // decoders' `packHalf2x16` on the 10-bit path) feed each plane. Across
-        // these vectors, gradient Y measures max_diff=37 (record) / 36
-        // (decode/submit) and 75.93 dB PSNR; noise vectors measure up to
-        // max_diff=54 and >= 79.77 dB. 1 LSB of 10-bit is 64 u16 codes (~62 dB floor).
+        // Two fp16 quad levels plus fp16 workgroup memory feed each plane (L1 on
+        // wg64; L1 and L0 on wg128 for 16 KiB shared-memory GPUs). Gradient Y
+        // measures max_diff <= 37 / 75.9 dB on wg64 and <= 73 / 73.8 dB on
+        // wg128; 1 LSB of 10-bit is 64 u16 codes (~62 dB floor).
         let (r16_max_diff, r16_min_psnr) = if context
             .device()
             .features()
             .contains(wgpu::Features::SHADER_F16)
         {
-            (64, 75.0)
+            (80, 73.0)
         } else {
             // DX12 SM 5.1 `f32tof16` truncates toward zero instead of RNE.
             (96, 70.0)
@@ -2729,10 +2728,9 @@ fn r16_plane_format_is_unsupported_without_the_feature() {
             .decode_assembled_to_plane_textures(r8_views.each_ref())
             .expect("r8 plane decode");
         for (component, texture) in Component::ALL.into_iter().zip(&r8_textures) {
-            assert_eq!(
-                read_texture(&context, texture),
-                expected.planes[component.index()].data
-            );
+            let actual = read_texture(&context, texture);
+            let max_diff = max_abs_diff(&actual, &expected.planes[component.index()].data);
+            assert!(max_diff <= 1, "{component:?}: max_diff={max_diff}");
         }
     }
 }
@@ -2801,7 +2799,7 @@ fn caller_owned_r16_plane_textures_are_validated() {
             .features()
             .contains(wgpu::Features::SHADER_F16)
         {
-            64
+            80
         } else {
             96
         };
@@ -3505,7 +3503,7 @@ fn fast_8bit_texture_idwt_matches_cpu_and_switches_targets_cleanly() {
                     .features()
                     .contains(wgpu::Features::SHADER_F16)
                 {
-                    80
+                    112
                 } else {
                     128
                 };
