@@ -424,6 +424,11 @@ impl QuadDequantParams {
                 continue;
             };
             params.bands[index].pad = [x, y, u32::try_from(band.index()).unwrap_or(0)];
+            // The texture inverse reads every level from the coded atlases; only
+            // the coarsest level keeps scalar `pyramid` writes for concealment.
+            if level + 1 < DECOMPOSITION_LEVELS {
+                params.bands[index].format = 1;
+            }
         }
         params
     }

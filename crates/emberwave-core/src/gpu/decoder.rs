@@ -240,6 +240,7 @@ struct FastTiles {
     tile_ids: wgpu::Buffer,
     regions: Vec<TileRegion>,
     l0_masked_region: TileRegion,
+    l1_masked_region: TileRegion,
     base_words_len: usize,
     tile_capacity_words: usize,
     full_counts: [u32; DECOMPOSITION_LEVELS],
@@ -249,9 +250,15 @@ struct FastTiles {
     l0_full_count: u32,
     l0_masked_count: u32,
     l0_ll_count: u32,
+    l0_lh_count: u32,
+    l1_full_count: u32,
+    l1_masked_count: u32,
     l1_ll_count: u32,
+    l1_lh_count: u32,
+    wg128_half_mode: bool,
     full_words: Vec<u32>,
     scratch_words: Vec<u32>,
+    pair_scratch: Vec<u32>,
     masked_spans: Vec<cull::MaskedBandSpans>,
     tile_upload: TileUploadSource,
     frame_tile_mode: FrameTileMode,
@@ -346,6 +353,8 @@ enum PlaneFill {
         plane_y_full_pipeline: Option<wgpu::ComputePipeline>,
         /// `main_plane_y_ll` pipeline for YUV420 level-0 pure-LL tile pairs.
         plane_y_ll_pipeline: Option<wgpu::ComputePipeline>,
+        /// `idwt_plane_y_lh_wg128` pipeline for YUV420 level-0 interior LH-only tiles.
+        plane_y_lh_pipeline: Option<wgpu::ComputePipeline>,
         /// `main_ll_out` pipeline for `rgba16float`-only levels (L2 and YUV444 L1).
         ll_pipeline: Option<wgpu::ComputePipeline>,
         /// Coarse-level (`decomposition >= 3`) pipeline writing `rgba32float`
@@ -360,8 +369,15 @@ enum PlaneFill {
         /// Level-1 interior pure-LL mixed pipeline for 128-wide non-subgroup GPUs
         /// (2,080 B workgroup memory, 2 barriers, no coded atlas reads).
         l1_ll_pipeline: Option<wgpu::ComputePipeline>,
+        /// Level-1 interior LH-only mixed pipeline for 128-wide non-subgroup GPUs
+        /// (1,600 B workgroup memory, no HL/HH reads).
+        l1_lh_pipeline: Option<wgpu::ComputePipeline>,
+        /// Level-1 interior full-detail mixed pipeline for 128-wide non-subgroup GPUs.
+        l1_full_pipeline: Option<wgpu::ComputePipeline>,
         /// Dedicated level-0 masked bind group for `main_plane_y`, pointing at `l0_masked_region`.
         plane_y_masked_bind_group: Option<wgpu::BindGroup>,
+        /// Dedicated level-1 masked/LH bind group for 128-wide non-subgroup GPUs.
+        l1_masked_bind_group: Option<wgpu::BindGroup>,
         bind_groups: Box<[Option<wgpu::BindGroup>; DECOMPOSITION_LEVELS]>,
         /// One workgroup per tile id, instead of the level's full grid.
         fast_tiles: bool,
@@ -466,6 +482,7 @@ fn allocate_band_images(
     queue: &wgpu::Queue,
     layout: &FrameLayout,
     atlas: &BandAtlas,
+    texture_wg128: bool,
 ) -> BandImages {
     let f16 = wgpu::TextureFormat::Rgba16Float;
     let f32 = wgpu::TextureFormat::Rgba32Float;
@@ -544,12 +561,11 @@ fn allocate_band_images(
     let tex_params = (0..DECOMPOSITION_LEVELS)
         .rev()
         .map(|level| {
-            uniform_buffer(
-                device,
-                queue,
-                "idwt tex params",
-                &TexLevelParams::new(layout, atlas, level),
-            )
+            let mut params = TexLevelParams::new(layout, atlas, level);
+            if texture_wg128 && level <= 1 {
+                params.ll_end *= 2;
+            }
+            uniform_buffer(device, queue, "idwt tex params", &params)
         })
         .collect();
     BandImages {
@@ -771,10 +787,11 @@ impl Decoder {
         let texture_idwt = atlas.is_some();
         let fast_tiles = texture_idwt;
         let tile_plan = fast_tiles.then(|| {
-            super::cull::plan_tiles(
+            super::cull::plan_tiles_with_wg128(
                 &layout,
                 u64::from(device.limits().min_storage_buffer_offset_alignment.max(256)),
                 false,
+                texture_idwt && texture_wg128,
             )
         });
         if let Some(plan) = &tile_plan {
@@ -916,7 +933,7 @@ impl Decoder {
             });
             let band_images = atlas
                 .as_ref()
-                .map(|atlas| allocate_band_images(&device, &queue, &layout, atlas));
+                .map(|atlas| allocate_band_images(&device, &queue, &layout, atlas, texture_wg128));
             let uploads = DecoderUploads::new(
                 &device,
                 DequantTarget {
@@ -1036,6 +1053,7 @@ impl Decoder {
                     tile_ids,
                     regions: plan.regions,
                     l0_masked_region: plan.l0_masked_region,
+                    l1_masked_region: plan.l1_masked_region,
                     base_words_len,
                     tile_capacity_words,
                     full_counts,
@@ -1045,9 +1063,15 @@ impl Decoder {
                     l0_full_count: full_l0_interior_count,
                     l0_masked_count: full_l0_border_count,
                     l0_ll_count: 0,
+                    l0_lh_count: 0,
+                    l1_full_count: 0,
+                    l1_masked_count: 0,
                     l1_ll_count: 0,
+                    l1_lh_count: 0,
+                    wg128_half_mode: false,
                     full_words,
                     scratch_words,
+                    pair_scratch: Vec::new(),
                     masked_spans: plan.masked_spans,
                     tile_upload: TileUploadSource::None,
                     frame_tile_mode: FrameTileMode::None,
@@ -2279,10 +2303,19 @@ impl Decoder {
                 &stages.ll_out,
                 plane_stage,
                 plane_ll_stage,
+                yuv420_plane_y
+                    .then_some(stages.plane_y_lh.as_ref())
+                    .flatten(),
                 plane_full_stage,
                 &stages.mixed,
                 yuv420_plane_y
                     .then_some(stages.l1_ll_mixed.as_ref())
+                    .flatten(),
+                yuv420_plane_y
+                    .then_some(stages.l1_lh_mixed.as_ref())
+                    .flatten(),
+                yuv420_plane_y
+                    .then_some(stages.l1_full_mixed.as_ref())
                     .flatten(),
                 &coarse_stages,
                 targets,
@@ -2339,12 +2372,16 @@ impl Decoder {
                 pipeline: stage.pipeline.clone(),
                 plane_y_full_pipeline: None,
                 plane_y_ll_pipeline: None,
+                plane_y_lh_pipeline: None,
                 ll_pipeline: None,
                 coarse_pipeline: None,
                 coarse_f16_pipeline: None,
                 mixed_pipeline: None,
                 l1_ll_pipeline: None,
+                l1_lh_pipeline: None,
+                l1_full_pipeline: None,
                 plane_y_masked_bind_group: None,
+                l1_masked_bind_group: None,
                 bind_groups,
                 fast_tiles: false,
             }
@@ -2413,9 +2450,12 @@ impl Decoder {
         ll_stage: &Stage,
         plane_stage: &Stage,
         plane_ll_stage: Option<&Stage>,
+        plane_lh_stage: Option<&Stage>,
         plane_full_stage: Option<&Stage>,
         mixed_stage: &Stage,
         l1_ll_stage: Option<&Stage>,
+        l1_lh_stage: Option<&Stage>,
+        l1_full_stage: Option<&Stage>,
         coarse_stages: &CoarseTextureStages,
         targets: [&wgpu::TextureView; 3],
         yuv420_plane_y: bool,
@@ -2560,16 +2600,45 @@ impl Decoder {
                     ],
                 })
             });
+            let l1_masked_bind_group = (yuv420_plane_y && self.texture_wg128).then(|| {
+                let l1_index = DECOMPOSITION_LEVELS - 2;
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("idwt texture l1 masked"),
+                    layout: &mixed_stage.layout,
+                    entries: &[
+                        entry(2, &self.idwt_stages[l1_index].params),
+                        texture(3, planes[0]),
+                        texture(4, planes[1]),
+                        texture(5, planes[2]),
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: tile_buffer,
+                                offset: tile_base_offset + fast.l1_masked_region.offset,
+                                size: std::num::NonZeroU64::new(fast.l1_masked_region.size),
+                            }),
+                        },
+                        texture(10, &images.coded_f16_view),
+                        texture(11, &images.lowpass_f16_l2_view),
+                        texture(12, &images.lowpass_f16_view),
+                        entry(13, &images.tex_params[l1_index]),
+                    ],
+                })
+            });
             PlaneFill::Store {
                 pipeline: plane_stage.pipeline.clone(),
                 plane_y_full_pipeline: plane_full_stage.map(|stage| stage.pipeline.clone()),
                 plane_y_ll_pipeline: plane_ll_stage.map(|stage| stage.pipeline.clone()),
+                plane_y_lh_pipeline: plane_lh_stage.map(|stage| stage.pipeline.clone()),
                 ll_pipeline: Some(ll_stage.pipeline.clone()),
                 coarse_pipeline: Some(coarse_stages.f32_out.pipeline.clone()),
                 coarse_f16_pipeline: Some(coarse_stages.f16_out.pipeline.clone()),
                 mixed_pipeline: Some(mixed_stage.pipeline.clone()),
                 l1_ll_pipeline: l1_ll_stage.map(|stage| stage.pipeline.clone()),
+                l1_lh_pipeline: l1_lh_stage.map(|stage| stage.pipeline.clone()),
+                l1_full_pipeline: l1_full_stage.map(|stage| stage.pipeline.clone()),
                 plane_y_masked_bind_group,
+                l1_masked_bind_group,
                 bind_groups,
                 fast_tiles: true,
             }
@@ -2766,10 +2835,36 @@ impl Decoder {
                     ],
                 })
             });
+            let l1_masked_bind_group = (yuv420_plane_y && self.texture_wg128).then(|| {
+                let l1_index = DECOMPOSITION_LEVELS - 2;
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("idwt packed texture l1 masked"),
+                    layout: &stages.mixed.layout,
+                    entries: &[
+                        entry(1, &self.packed),
+                        entry(2, &self.idwt_stages[l1_index].params),
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: tile_buffer,
+                                offset: tile_base_offset + fast.l1_masked_region.offset,
+                                size: std::num::NonZeroU64::new(fast.l1_masked_region.size),
+                            }),
+                        },
+                        texture(10, &images.coded_f16_view),
+                        texture(11, &images.lowpass_f16_l2_view),
+                        texture(12, &images.lowpass_f16_view),
+                        entry(13, &images.tex_params[l1_index]),
+                    ],
+                })
+            });
             PlaneFill::Store {
                 pipeline: active_plane_stage.pipeline.clone(),
                 plane_y_full_pipeline: yuv420_plane_y.then(|| stages.plane_y_full.pipeline.clone()),
                 plane_y_ll_pipeline: yuv420_plane_y.then(|| stages.plane_y_ll.pipeline.clone()),
+                plane_y_lh_pipeline: yuv420_plane_y
+                    .then(|| stages.plane_y_lh.as_ref().map(|s| s.pipeline.clone()))
+                    .flatten(),
                 ll_pipeline: Some(stages.ll_out.pipeline.clone()),
                 coarse_pipeline: Some(coarse_stages.f32_out.pipeline.clone()),
                 coarse_f16_pipeline: Some(coarse_stages.f16_out.pipeline.clone()),
@@ -2777,7 +2872,14 @@ impl Decoder {
                 l1_ll_pipeline: yuv420_plane_y
                     .then(|| stages.l1_ll_mixed.as_ref().map(|s| s.pipeline.clone()))
                     .flatten(),
+                l1_lh_pipeline: yuv420_plane_y
+                    .then(|| stages.l1_lh_mixed.as_ref().map(|s| s.pipeline.clone()))
+                    .flatten(),
+                l1_full_pipeline: yuv420_plane_y
+                    .then(|| stages.l1_full_mixed.as_ref().map(|s| s.pipeline.clone()))
+                    .flatten(),
                 plane_y_masked_bind_group,
+                l1_masked_bind_group,
                 bind_groups,
                 fast_tiles: true,
             }
@@ -2895,7 +2997,12 @@ impl Decoder {
             fast.l0_full_count = fast.full_l0_interior_count;
             fast.l0_masked_count = fast.full_l0_border_count;
             fast.l0_ll_count = 0;
+            fast.l0_lh_count = 0;
+            fast.l1_full_count = 0;
+            fast.l1_masked_count = 0;
             fast.l1_ll_count = 0;
+            fast.l1_lh_count = 0;
+            fast.wg128_half_mode = false;
             fast.frame_tile_mode = FrameTileMode::Full;
             let push_full_copies = |tile_copies: &mut Vec<(u64, u64, u64)>,
                                     base_words_len: usize,
@@ -2944,7 +3051,10 @@ impl Decoder {
             fast.frame_tile_mode = FrameTileMode::Sparse;
             let base_words_len = fast.base_words_len;
             let l0_masked_word_offset = (fast.l0_masked_region.offset / 4) as usize;
-            let needed_words = if split_l0_y {
+            let wg128_split = split_l0_y && self.texture_wg128;
+            let needed_words = if wg128_split {
+                ((fast.l1_masked_region.offset + fast.l1_masked_region.size) / 4) as usize
+            } else if split_l0_y {
                 l0_masked_word_offset + l0_full as usize
             } else {
                 base_words_len
@@ -2966,35 +3076,76 @@ impl Decoder {
                 split_l0_y.then_some(l0_masked_word_offset),
             );
             fast.counts = fast.full_counts;
+            fast.l0_lh_count = 0;
+            fast.l1_full_count = 0;
+            fast.l1_masked_count = 0;
             fast.l1_ll_count = 0;
-            if split_l0_y {
+            fast.l1_lh_count = 0;
+            fast.wg128_half_mode = false;
+            if wg128_split {
+                let l0_index = DECOMPOSITION_LEVELS - 1;
+                let l0_start = (fast.regions[l0_index].offset / 4) as usize;
+                let l0_pairs = l0_full as usize;
+                let l0_cap = (fast.regions[l0_index].size / 4) as usize;
+                fast.pair_scratch.clear();
+                fast.pair_scratch
+                    .extend_from_slice(&dst_words[l0_start..l0_start + partition.full as usize]);
+                fast.pair_scratch.extend_from_slice(
+                    &dst_words[l0_start + l0_pairs - partition.ll as usize..l0_start + l0_pairs],
+                );
+                fast.pair_scratch.extend_from_slice(
+                    &dst_words
+                        [l0_masked_word_offset..l0_masked_word_offset + partition.masked as usize],
+                );
+                let layout = self.assembler.layout();
+                let (l0_bw, l0_bh) = layout.level_size(0);
+                let (l0_pw, l0_ph) = layout.plane_size(Component::Y);
+                let (l0_f, l0_ll, l0_m, l0_lh) = expand_wg128_halves(
+                    &fast.pair_scratch,
+                    dst_words,
+                    l0_start,
+                    l0_masked_word_offset,
+                    l0_cap,
+                    2 * l0_bw,
+                    2 * l0_bh,
+                    l0_pw,
+                    l0_ph,
+                );
+                fast.l0_full_count = l0_f;
+                fast.l0_ll_count = l0_ll;
+                fast.l0_masked_count = l0_m;
+                fast.l0_lh_count = l0_lh;
+
+                let l1_index = DECOMPOSITION_LEVELS - 2;
+                let l1_start = (fast.regions[l1_index].offset / 4) as usize;
+                let l1_pairs = fast.full_counts[l1_index] as usize;
+                let l1_cap = (fast.regions[l1_index].size / 4) as usize;
+                let l1_masked_word_offset = (fast.l1_masked_region.offset / 4) as usize;
+                let (l1_bw, l1_bh) = layout.level_size(1);
+                let (l1_pw, l1_ph) = layout.plane_size(Component::Cb);
+                fast.pair_scratch.clear();
+                fast.pair_scratch
+                    .extend_from_slice(&dst_words[l1_start..l1_start + l1_pairs]);
+                let (l1_f, l1_ll, l1_m, l1_lh) = expand_wg128_halves(
+                    &fast.pair_scratch,
+                    dst_words,
+                    l1_start,
+                    l1_masked_word_offset,
+                    l1_cap,
+                    2 * l1_bw,
+                    2 * l1_bh,
+                    l1_pw,
+                    l1_ph,
+                );
+                fast.l1_full_count = l1_f;
+                fast.l1_ll_count = l1_ll;
+                fast.l1_masked_count = l1_m;
+                fast.l1_lh_count = l1_lh;
+                fast.wg128_half_mode = true;
+            } else if split_l0_y {
                 fast.l0_full_count = partition.full;
                 fast.l0_masked_count = partition.masked;
                 fast.l0_ll_count = partition.ll;
-                if self.texture_wg128 {
-                    let l1_index = DECOMPOSITION_LEVELS - 2;
-                    let l1_start = (fast.regions[l1_index].offset / 4) as usize;
-                    let l1_len = fast.full_counts[l1_index] as usize;
-                    let (l1_pw, l1_ph) = self.assembler.layout().plane_size(Component::Cb);
-                    let l1_slice = &mut dst_words[l1_start..l1_start + l1_len];
-                    let mut front = 0usize;
-                    let mut back = l1_len;
-                    while front < back {
-                        let w = u32::from_le(l1_slice[front]);
-                        let mode = w >> 30;
-                        let tx = w & 0xFFF;
-                        let ty = (w >> 16) & 0x1FF;
-                        let interior =
-                            tx >= 1 && tx * 64 + 68 <= l1_pw && ty >= 1 && ty * 32 + 36 <= l1_ph;
-                        if mode == 1 && interior {
-                            back -= 1;
-                            l1_slice.swap(front, back);
-                        } else {
-                            front += 1;
-                        }
-                    }
-                    fast.l1_ll_count = (l1_len - back) as u32;
-                }
             } else {
                 fast.l0_full_count = l0_full;
                 fast.l0_masked_count = 0;
@@ -3005,7 +3156,26 @@ impl Decoder {
                     fast.clear_slot_full(slot_idx);
                 }
             }
-            let copy_words = if split_l0_y && partition.masked > 0 {
+            let copy_words = if wg128_split {
+                if base_words_len > 0 {
+                    fast.tile_copies.push((0, 0, base_words_len as u64 * 4));
+                }
+                if fast.l0_masked_count > 0 || fast.l0_lh_count > 0 {
+                    fast.tile_copies.push((
+                        fast.l0_masked_region.offset,
+                        fast.l0_masked_region.offset,
+                        fast.l0_masked_region.size,
+                    ));
+                }
+                if fast.l1_masked_count > 0 || fast.l1_lh_count > 0 {
+                    fast.tile_copies.push((
+                        fast.l1_masked_region.offset,
+                        fast.l1_masked_region.offset,
+                        fast.l1_masked_region.size,
+                    ));
+                }
+                needed_words
+            } else if split_l0_y && partition.masked > 0 {
                 if base_words_len > 0 {
                     fast.tile_copies.push((0, 0, base_words_len as u64 * 4));
                 }
@@ -3031,7 +3201,12 @@ impl Decoder {
             fast.l0_full_count = 0;
             fast.l0_masked_count = 0;
             fast.l0_ll_count = 0;
+            fast.l0_lh_count = 0;
+            fast.l1_full_count = 0;
+            fast.l1_masked_count = 0;
             fast.l1_ll_count = 0;
+            fast.l1_lh_count = 0;
+            fast.wg128_half_mode = false;
             fast.frame_tile_mode = FrameTileMode::Empty;
         } else {
             fast.frame_tile_mode = FrameTileMode::Sparse;
@@ -3240,7 +3415,12 @@ impl Decoder {
                 fast.l0_masked_count = 0;
             }
             fast.l0_ll_count = 0;
+            fast.l0_lh_count = 0;
+            fast.l1_full_count = 0;
+            fast.l1_masked_count = 0;
             fast.l1_ll_count = 0;
+            fast.l1_lh_count = 0;
+            fast.wg128_half_mode = false;
             fast.tile_upload = if wrote_direct {
                 TileUploadSource::Direct(total_words)
             } else {
@@ -3843,12 +4023,16 @@ impl Decoder {
             plane_pipeline,
             plane_y_full_pipeline,
             plane_y_ll_pipeline,
+            plane_y_lh_pipeline,
             ll_pipeline,
             coarse_pipeline,
             coarse_f16_pipeline,
             mixed_pipeline,
             l1_ll_pipeline,
+            l1_lh_pipeline,
+            l1_full_pipeline,
             plane_y_masked_bind_group,
+            l1_masked_bind_group,
             stores,
             fast_tiles,
         ) = match idwt_fill {
@@ -3856,28 +4040,40 @@ impl Decoder {
                 pipeline,
                 plane_y_full_pipeline,
                 plane_y_ll_pipeline,
+                plane_y_lh_pipeline,
                 ll_pipeline,
                 coarse_pipeline,
                 coarse_f16_pipeline,
                 mixed_pipeline,
                 l1_ll_pipeline,
+                l1_lh_pipeline,
+                l1_full_pipeline,
                 plane_y_masked_bind_group,
+                l1_masked_bind_group,
                 bind_groups,
                 fast_tiles,
             }) => (
                 Some(pipeline),
                 plane_y_full_pipeline.as_ref(),
                 plane_y_ll_pipeline.as_ref(),
+                plane_y_lh_pipeline.as_ref(),
                 ll_pipeline.as_ref(),
                 coarse_pipeline.as_ref(),
                 coarse_f16_pipeline.as_ref(),
                 mixed_pipeline.as_ref(),
                 l1_ll_pipeline.as_ref(),
+                l1_lh_pipeline.as_ref(),
+                l1_full_pipeline.as_ref(),
                 plane_y_masked_bind_group.as_ref(),
+                l1_masked_bind_group.as_ref(),
                 bind_groups.as_slice(),
                 *fast_tiles,
             ),
             _ => (
+                None,
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -3908,28 +4104,62 @@ impl Decoder {
                 if let (Some(fast), Some(ll_only_pipeline)) =
                     (self.fast.as_ref(), plane_y_ll_pipeline)
                 {
+                    let x_groups = if fast.wg128_half_mode { 1 } else { 2 };
                     if fast.l0_ll_count > 0 {
                         pass.set_pipeline(ll_only_pipeline);
                         pass.set_bind_group(0, bind_group, &[]);
-                        pass.dispatch_workgroups(2, fast.l0_ll_count, 1);
+                        pass.dispatch_workgroups(x_groups, fast.l0_ll_count, 1);
+                    }
+                    if fast.l0_lh_count > 0 {
+                        let lh_pipeline = plane_y_lh_pipeline.unwrap_or(pipeline);
+                        let masked_bind_group = plane_y_masked_bind_group.unwrap_or(bind_group);
+                        pass.set_pipeline(lh_pipeline);
+                        pass.set_bind_group(0, masked_bind_group, &[]);
+                        pass.dispatch_workgroups(x_groups, fast.l0_lh_count, 1);
                     }
                     if fast.l0_full_count > 0 {
                         let full_pipeline = plane_y_full_pipeline.unwrap_or(pipeline);
                         pass.set_pipeline(full_pipeline);
                         pass.set_bind_group(0, bind_group, &[]);
-                        pass.dispatch_workgroups(2, fast.l0_full_count, 1);
+                        pass.dispatch_workgroups(x_groups, fast.l0_full_count, 1);
                     }
                     if fast.l0_masked_count > 0 {
                         let masked_bind_group = plane_y_masked_bind_group.unwrap_or(bind_group);
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, masked_bind_group, &[]);
-                        pass.dispatch_workgroups(2, fast.l0_masked_count, 1);
+                        pass.dispatch_workgroups(x_groups, fast.l0_masked_count, 1);
                     }
                     return;
                 }
             }
             if decomposition == 1 && stage.writes_plane && fast_tiles && self.texture_idwt {
                 if let (Some(fast), Some(l1_ll)) = (self.fast.as_ref(), l1_ll_pipeline) {
+                    if fast.wg128_half_mode {
+                        let masked_bg = l1_masked_bind_group.unwrap_or(bind_group);
+                        if fast.l1_ll_count > 0 {
+                            pass.set_pipeline(l1_ll);
+                            pass.set_bind_group(0, bind_group, &[]);
+                            pass.dispatch_workgroups(1, fast.l1_ll_count, 1);
+                        }
+                        if fast.l1_lh_count > 0 {
+                            let l1_lh = l1_lh_pipeline.unwrap_or(pipeline);
+                            pass.set_pipeline(l1_lh);
+                            pass.set_bind_group(0, masked_bg, &[]);
+                            pass.dispatch_workgroups(1, fast.l1_lh_count, 1);
+                        }
+                        if fast.l1_full_count > 0 {
+                            let l1_full = l1_full_pipeline.unwrap_or(pipeline);
+                            pass.set_pipeline(l1_full);
+                            pass.set_bind_group(0, bind_group, &[]);
+                            pass.dispatch_workgroups(1, fast.l1_full_count, 1);
+                        }
+                        if fast.l1_masked_count > 0 {
+                            pass.set_pipeline(pipeline);
+                            pass.set_bind_group(0, masked_bg, &[]);
+                            pass.dispatch_workgroups(1, fast.l1_masked_count, 1);
+                        }
+                        return;
+                    }
                     if fast.l1_ll_count > 0 {
                         pass.set_pipeline(l1_ll);
                         pass.set_bind_group(0, bind_group, &[]);
@@ -4638,6 +4868,67 @@ impl Decoder {
             }
         })
     }
+}
+
+/// Expands packed 64x32 tile-pair IDs into per-32x32 half-tile buckets for
+/// 128-wide non-subgroup GPUs: Region A holds `[FULL -> ... <- LL]` and Region B
+/// holds `[MASKED/EDGE -> ... <- LH]`, skipping out-of-bounds right halves.
+#[allow(clippy::too_many_arguments)]
+fn expand_wg128_halves(
+    pairs: &[u32],
+    dst_words: &mut [u32],
+    reg_a_off: usize,
+    reg_b_off: usize,
+    cap_words: usize,
+    iw: u32,
+    ih: u32,
+    pw: u32,
+    ph: u32,
+) -> (u32, u32, u32, u32) {
+    let mut full = 0usize;
+    let mut ll_pos = cap_words;
+    let mut masked = 0usize;
+    let mut lh_pos = cap_words;
+    for &w_le in pairs {
+        let w = u32::from_le(w_le);
+        let tx = w & 0xFFF;
+        let ty = (w >> 16) & 0x1FF;
+        let mode = w >> 30;
+        let tile_y = ty * 32;
+        let y_interior = tile_y >= 4 && tile_y + 36 <= ih && tile_y + 32 <= ph;
+        for half in 0u32..2u32 {
+            let tile_x = tx * 64 + half * 32;
+            if tile_x >= iw {
+                continue;
+            }
+            let mask = if half == 0 {
+                (w >> 25) & 7
+            } else {
+                (w >> 12) & 7
+            };
+            let w_half = (w | (half << 15)).to_le();
+            let interior = y_interior && tile_x >= 4 && tile_x + 36 <= iw && tile_x + 32 <= pw;
+            if interior && (mode == 1 || (mode == 2 && mask == 0)) {
+                ll_pos -= 1;
+                dst_words[reg_a_off + ll_pos] = w_half;
+            } else if interior && mode == 2 && mask == 2 {
+                lh_pos -= 1;
+                dst_words[reg_b_off + lh_pos] = w_half;
+            } else if interior && (mode == 0 || (mode == 2 && mask == 7)) {
+                dst_words[reg_a_off + full] = w_half;
+                full += 1;
+            } else {
+                dst_words[reg_b_off + masked] = w_half;
+                masked += 1;
+            }
+        }
+    }
+    (
+        full as u32,
+        (cap_words - ll_pos) as u32,
+        masked as u32,
+        (cap_words - lh_pos) as u32,
+    )
 }
 
 fn resolve_uma_slot_tiles<'a>(

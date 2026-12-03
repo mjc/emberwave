@@ -133,6 +133,7 @@ pub mod shader_sources {
     /// for 128-wide non-subgroup GPUs (such as PowerVR). Not among [`ALL`].
     pub const IDWT_TEX_L1_WG128: &str = include_str!("shaders/idwt_tex_l1_wg128.wgsl");
     pub const IDWT_PLANE_Y_LL_WG128: &str = include_str!("shaders/idwt_plane_y_ll_wg128.wgsl");
+    pub const IDWT_PLANE_Y_LH_WG128: &str = include_str!("shaders/idwt_plane_y_lh_wg128.wgsl");
     pub const IDWT_PLANE_Y_FULL_WG128: &str = include_str!("shaders/idwt_plane_y_full_wg128.wgsl");
     pub const IDWT_TEX_L1_WG128_R8: &str = concat!(
         include_str!("shaders/idwt_tex_l1_wg128.wgsl"),
@@ -143,6 +144,11 @@ pub mod shader_sources {
         include_str!("shaders/idwt_plane_y_ll_wg128.wgsl"),
         "\n",
         include_str!("shaders/idwt_plane_y_ll_wg128_store.wgsl"),
+    );
+    pub const IDWT_PLANE_Y_LH_WG128_R8: &str = concat!(
+        include_str!("shaders/idwt_plane_y_lh_wg128.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_plane_y_lh_wg128_store.wgsl"),
     );
     pub const IDWT_PLANE_Y_FULL_WG128_R8: &str = concat!(
         include_str!("shaders/idwt_plane_y_full_wg128.wgsl"),

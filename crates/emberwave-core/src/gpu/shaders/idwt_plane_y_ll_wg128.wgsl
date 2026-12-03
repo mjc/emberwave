@@ -214,7 +214,8 @@ fn main_packed(
     let packed_id = tile_ids[tex.ll_end - 1u - wg.y];
     let tile_ix = packed_id & 0xFFFu;
     let tile_iy = (packed_id >> 16u) & 0x1FFu;
-    let tile_x = i32(tile_ix * 64u) + i32(wg.x) * 32;
+    let half = ((packed_id >> 15u) & 1u) | wg.x;
+    let tile_x = i32(tile_ix * 64u + half * 32u);
     let tile_y = i32(tile_iy * 32u);
 
     let px = lift_ll_tile_row8(tile_x, tile_y, tid);
@@ -235,9 +236,10 @@ fn main_l1_mixed(
     let packed_id = tile_ids[tex.ll_end - 1u - wg.y];
     let tile_ix = packed_id & 0xFFFu;
     let tile_iy = (packed_id >> 16u) & 0x1FFu;
+    let half = ((packed_id >> 15u) & 1u) | wg.x;
     let z = (packed_id >> 28u) & 3u;
     let comp = params.comps[z];
-    let tile_x = i32(tile_ix * 64u) + i32(wg.x) * 32;
+    let tile_x = i32(tile_ix * 64u + half * 32u);
     let tile_y = i32(tile_iy * 32u);
 
     lift_ll_vertical(z, tile_x, tile_y, tid);

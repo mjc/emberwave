@@ -34,6 +34,7 @@ struct TexLevelParams {
 @group(0) @binding(9) var<storage, read> tile_ids: array<u32>;
 @group(0) @binding(10) var coded: texture_2d_array<f32>;
 @group(0) @binding(11) var ll_in: texture_2d_array<f32>;
+@group(0) @binding(12) var ll_out: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(13) var<uniform> tex: TexLevelParams;
 
 const ALPHA: f32 = -1.586134342059924;
@@ -126,16 +127,16 @@ fn lift6x2_full(base0: u32, base1: u32) -> Strip6x2 {
     );
 }
 
-fn lift_full_tile_row8(tile_x: i32, tile_y: i32, tid: u32) -> mat2x4<f32> {
+fn lift_full_vertical(z: u32, tile_x: i32, tile_y: i32, tid: u32) {
     if (tid < 100u) {
         let lqy = tid / 10u;
         let lqx = tid - lqy * 10u;
         let q = vec2<i32>((tile_x >> 2) + i32(lqx) - 1, (tile_y >> 2) + i32(lqy) - 1);
-        let origins = tex.origin[0];
+        let origins = tex.origin[z];
         let hl_o = vec2<i32>(i32(origins.y & 0xFFFFu), i32(origins.y >> 16u));
         let lh_o = vec2<i32>(i32(origins.z & 0xFFFFu), i32(origins.z >> 16u));
         let hh_o = vec2<i32>(i32(origins.w & 0xFFFFu), i32(origins.w >> 16u));
-        let ll = textureLoad(ll_in, q, 0, 0);
+        let ll = textureLoad(ll_in, q, i32(z), 0);
         let hl = textureLoad(coded, hl_o + q, 0, 0);
         let lh = textureLoad(coded, lh_o + q, 0, 0);
         let hh = textureLoad(coded, hh_o + q, 0, 0);
@@ -182,7 +183,9 @@ fn lift_full_tile_row8(tile_x: i32, tile_y: i32, tid: u32) -> mat2x4<f32> {
         }
     }
     workgroupBarrier();
+}
 
+fn lift_full_horiz_row8(tid: u32) -> mat2x4<f32> {
     let row = tid >> 2u;
     let seg_h = tid & 3u;
     let base = row * 20u + seg_h * 4u;
@@ -243,6 +246,66 @@ fn lift_full_tile_row8(tile_x: i32, tile_y: i32, tid: u32) -> mat2x4<f32> {
     );
 }
 
+fn finish_ll_out_full(z: u32, tile_x: u32, tile_y: u32, tid: u32) {
+    let qrow = tid >> 3u;
+    let seg = tid & 7u;
+    let base0 = (qrow * 2u) * 20u + seg * 2u;
+    let base1 = base0 + 20u;
+    let p0 = load_smem(base0 + 0u);
+    let p1 = load_smem(base0 + 1u);
+    let p2 = load_smem(base0 + 2u);
+    let p3 = load_smem(base0 + 3u);
+    let p4 = load_smem(base0 + 4u);
+    let p5 = load_smem(base0 + 5u);
+
+    let q0 = load_smem(base1 + 0u);
+    let q1 = load_smem(base1 + 1u);
+    let q2 = load_smem(base1 + 2u);
+    let q3 = load_smem(base1 + 3u);
+    let q4 = load_smem(base1 + 4u);
+    let q5 = load_smem(base1 + 5u);
+
+    let v1 = vec2<f32>(p0.y, q0.y) * INV_K;
+    var v2 = vec2<f32>(p1.x, q1.x) * K;
+    var v3 = vec2<f32>(p1.y, q1.y) * INV_K;
+    var v4 = vec2<f32>(p2.x, q2.x) * K;
+    var v5 = vec2<f32>(p2.y, q2.y) * INV_K;
+    var v6 = vec2<f32>(p3.x, q3.x) * K;
+    var v7 = vec2<f32>(p3.y, q3.y) * INV_K;
+    var v8 = vec2<f32>(p4.x, q4.x) * K;
+    var v9 = vec2<f32>(p4.y, q4.y) * INV_K;
+    var v10 = vec2<f32>(p5.x, q5.x) * K;
+    let v11 = vec2<f32>(p5.y, q5.y) * INV_K;
+
+    v2 = v2 - DELTA * (v1 + v3);
+    v4 = v4 - DELTA * (v3 + v5);
+    v6 = v6 - DELTA * (v5 + v7);
+    v8 = v8 - DELTA * (v7 + v9);
+    v10 = v10 - DELTA * (v9 + v11);
+
+    v3 = v3 - GAMMA * (v2 + v4);
+    v5 = v5 - GAMMA * (v4 + v6);
+    v7 = v7 - GAMMA * (v6 + v8);
+    v9 = v9 - GAMMA * (v8 + v10);
+
+    v4 = v4 - BETA * (v3 + v5);
+    v6 = v6 - BETA * (v5 + v7);
+    v8 = v8 - BETA * (v7 + v9);
+
+    v5 = v5 - ALPHA * (v4 + v6);
+    v7 = v7 - ALPHA * (v6 + v8);
+
+    let qx = (tile_x >> 1u) + seg * 2u;
+    let qy = (tile_y >> 1u) + qrow;
+    textureStore(ll_out, vec2<u32>(qx, qy), i32(z), vec4<f32>(v4.x, v5.x, v4.y, v5.y));
+    textureStore(ll_out, vec2<u32>(qx + 1u, qy), i32(z), vec4<f32>(v6.x, v7.x, v6.y, v7.y));
+}
+
+fn lift_full_tile_row8(tile_x: i32, tile_y: i32, tid: u32) -> mat2x4<f32> {
+    lift_full_vertical(0u, tile_x, tile_y, tid);
+    return lift_full_horiz_row8(tid);
+}
+
 fn pack_unorm8_4(v: vec4<f32>) -> u32 {
     let p = vec4<u32>(round(clamp(v + vec4<f32>(DC_SHIFT), vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
     return p.x | (p.y << 8u) | (p.z << 16u) | (p.w << 24u);
@@ -256,7 +319,8 @@ fn main_packed(
     let packed_id = tile_ids[wg.y];
     let tile_ix = packed_id & 0xFFFu;
     let tile_iy = (packed_id >> 16u) & 0x1FFu;
-    let tile_x = i32(tile_ix * 64u) + i32(wg.x) * 32;
+    let half = ((packed_id >> 15u) & 1u) | wg.x;
+    let tile_x = i32(tile_ix * 64u + half * 32u);
     let tile_y = i32(tile_iy * 32u);
 
     let px = lift_full_tile_row8(tile_x, tile_y, tid);
@@ -267,4 +331,32 @@ fn main_packed(
     let off = comp.image_offset + (u32(tile_y) + row) * comp.image_stride + word_x;
     packed[off] = pack_unorm8_4(px[0]);
     packed[off + 1u] = pack_unorm8_4(px[1]);
+}
+
+@compute @workgroup_size(128)
+fn main_l1_mixed(
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let packed_id = tile_ids[wg.y];
+    let tile_ix = packed_id & 0xFFFu;
+    let tile_iy = (packed_id >> 16u) & 0x1FFu;
+    let half = ((packed_id >> 15u) & 1u) | wg.x;
+    let z = (packed_id >> 28u) & 3u;
+    let comp = params.comps[z];
+    let tile_x = i32(tile_ix * 64u + half * 32u);
+    let tile_y = i32(tile_iy * 32u);
+
+    lift_full_vertical(z, tile_x, tile_y, tid);
+    if (comp.is_plane == 1u) {
+        let px = lift_full_horiz_row8(tid);
+        let row = tid >> 2u;
+        let seg_h = tid & 3u;
+        let word_x = (u32(tile_x) + seg_h * 8u) >> 2u;
+        let off = comp.image_offset + (u32(tile_y) + row) * comp.image_stride + word_x;
+        packed[off] = pack_unorm8_4(px[0]);
+        packed[off + 1u] = pack_unorm8_4(px[1]);
+        return;
+    }
+    finish_ll_out_full(z, u32(tile_x), u32(tile_y), tid);
 }

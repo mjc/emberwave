@@ -114,6 +114,7 @@ pub(crate) struct L0Partition {
 pub(crate) struct TilePlan {
     pub regions: Vec<TileRegion>,
     pub l0_masked_region: TileRegion,
+    pub l1_masked_region: TileRegion,
     pub counts: Vec<u32>,
     pub words: Vec<u32>,
     pub masked_spans: Vec<MaskedBandSpans>,
@@ -1177,7 +1178,17 @@ pub(crate) fn full_ids(layout: &FrameLayout, level: usize, skip: Option<Componen
 
 /// Tile lists for the fast inverse transform, one region per level from coarse
 /// to fine. Regions start on `align` so each can be bound on its own.
+#[cfg(test)]
 pub(crate) fn plan_tiles(layout: &FrameLayout, align: u64, fuse_y_l1: bool) -> TilePlan {
+    plan_tiles_with_wg128(layout, align, fuse_y_l1, false)
+}
+
+pub(crate) fn plan_tiles_with_wg128(
+    layout: &FrameLayout,
+    align: u64,
+    fuse_y_l1: bool,
+    wg128_halves: bool,
+) -> TilePlan {
     let align = align.max(4);
     let mut offset = 0u64;
     let mut words = Vec::new();
@@ -1258,17 +1269,35 @@ pub(crate) fn plan_tiles(layout: &FrameLayout, align: u64, fuse_y_l1: bool) -> T
 
         // A binding size of zero is not a buffer binding. An empty level still
         // occupies one word and dispatches nothing.
-        let size = (ids.len() as u64 * 4).max(4);
+        let cap_words = if wg128_halves && level <= 1 {
+            (ids.len() as u64) * 2
+        } else {
+            ids.len() as u64
+        };
+        let size = (cap_words * 4).max(4);
         regions.push(TileRegion { offset, size });
         counts.push(ids.len() as u32);
         offset = align_up(offset + size, align);
     }
-    let l0_masked_size = (counts.last().copied().unwrap_or(0) as u64 * 4).max(4);
+    let l0_words = counts.last().copied().unwrap_or(0) as u64;
+    let l0_masked_size = ((if wg128_halves { l0_words * 2 } else { l0_words }) * 4).max(4);
     let l0_masked_region = TileRegion {
         offset,
         size: l0_masked_size,
     };
     offset = align_up(offset + l0_masked_size, align);
+    let l1_masked_region = if wg128_halves && counts.len() >= 2 {
+        let l1_words = counts[counts.len() - 2] as u64;
+        let l1_masked_size = (l1_words * 2 * 4).max(4);
+        let region = TileRegion {
+            offset,
+            size: l1_masked_size,
+        };
+        offset = align_up(offset + l1_masked_size, align);
+        region
+    } else {
+        TileRegion { offset: 0, size: 4 }
+    };
     let total_words = (offset / 4) as usize;
     if words.len() < total_words {
         words.resize(total_words, 0);
@@ -1276,6 +1305,7 @@ pub(crate) fn plan_tiles(layout: &FrameLayout, align: u64, fuse_y_l1: bool) -> T
     TilePlan {
         regions,
         l0_masked_region,
+        l1_masked_region,
         counts,
         words,
         masked_spans,
