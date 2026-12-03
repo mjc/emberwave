@@ -687,11 +687,14 @@ fn plane_texture(
 #[test]
 fn planes_stored_into_textures_are_the_copied_planes() {
     let context = gpu_or_return!();
-    // Metal stores the planes from the inverse transform, the other backends
-    // copy them in (decision D52).
-    let metal = context.adapter_info().backend == wgpu::Backend::Metal;
-    assert_eq!(context.stores_planes(), metal);
-    if !metal {
+    // Metal and Vulkan store the planes from the inverse transform where the
+    // adapter supports R8Unorm storage; DX12/WARP keeps copies (decision D52).
+    let expected_stores = matches!(
+        context.adapter_info().backend,
+        wgpu::Backend::Metal | wgpu::Backend::Vulkan
+    );
+    assert_eq!(context.stores_planes(), expected_stores);
+    if !expected_stores {
         return;
     }
     // Textures a client samples, which decodes copy into, or store into.

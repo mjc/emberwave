@@ -771,7 +771,6 @@ fn main_packed(
     let raw = inverse_transform8x2_cols_raw(tid, ll_only);
     let row = tid >> 2u;
     let c = tid & 3u;
-    let quads = transpose_quads_4x4(c, raw);
 
     if (comp.is_plane == 1u) {
         let x0 = u32(tile_x) + 8u * c;
@@ -781,6 +780,7 @@ fn main_packed(
         return;
     }
 
+    let quads = transpose_quads_4x4(c, raw);
     let qx = (u32(tile_x) >> 1u) + c;
     let qy = (u32(tile_y) >> 1u) + row;
     let qw = params.image_width >> 1u;

@@ -3151,3 +3151,123 @@ fn vulkan_cached_uma_ring_resize_concealment_and_direct_assembly() {
         }
     }
 }
+
+#[test]
+fn vulkan_r8_plane_storage_direct_store_matches_reference() {
+    let Some(client) = Client::new() else {
+        return;
+    };
+    // SAFETY: `client.physical` belongs to `client.instance`.
+    let props = unsafe {
+        client
+            .instance
+            .get_physical_device_format_properties(client.physical, vk::Format::R8_UNORM)
+    };
+    if !props
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+    {
+        return;
+    }
+
+    let (names, device) = client.device();
+    let context = client.context(&device, &names, 0, None);
+    let mut decoder = ptr::null_mut();
+    // SAFETY: a live context and a pointer to store the decoder in.
+    let status =
+        unsafe { emberwave_decoder_create(context, 192, 136, EMBERWAVE_CHROMA_420, &mut decoder) };
+    assert_eq!(status, EmberwaveStatus::Ok, "{}", last_error());
+
+    let stream_frames = frames();
+    let expected_yuv: Vec<_> = stream_frames
+        .iter()
+        .map(|frame| expected(decoder, frame).1)
+        .collect();
+    let semaphore = client.timeline(&device);
+    let mut signal_value = 0u64;
+
+    for usage in [
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC,
+    ] {
+        let planes = [(192, 136), (96, 68), (96, 68)]
+            .map(|size| client.image(&device, vk::Format::R8_UNORM, size, usage));
+        let wrapped_planes: Vec<*mut EmberwaveTexture> = planes
+            .iter()
+            .zip([EMBERWAVE_PLANE_Y, EMBERWAVE_PLANE_CB, EMBERWAVE_PLANE_CR])
+            .map(|(image, plane)| {
+                wrapped(decoder, image, vk::Format::R8_UNORM, usage, Some(plane))
+                    .unwrap_or_else(|(s, m)| panic!("wrap {usage:?}: {s:?}: {m}"))
+            })
+            .collect();
+
+        for (index, (frame, yuv)) in stream_frames.iter().zip(&expected_yuv).enumerate() {
+            signal_value += 1;
+            let signal = EmberwaveVulkanSync {
+                signal_semaphore: semaphore.as_raw(),
+                signal_value,
+                flags: EMBERWAVE_SYNC_SIGNAL_TIMELINE,
+                ..Default::default()
+            };
+            // SAFETY: live decoder, assembled packet, live storage-capable R8 planes, and timeline semaphore.
+            unsafe {
+                emberwave_decoder_clear(decoder);
+                assert_eq!(
+                    emberwave_decoder_push_packet(decoder, frame.as_ptr(), frame.len()),
+                    EmberwaveStatus::Ok,
+                    "{}",
+                    last_error()
+                );
+                assert_eq!(
+                    emberwave_decoder_submit_plane_textures_vulkan(
+                        decoder,
+                        wrapped_planes[0],
+                        wrapped_planes[1],
+                        wrapped_planes[2],
+                        &signal
+                    ),
+                    EmberwaveStatus::Ok,
+                    "{}",
+                    last_error()
+                );
+            }
+            for (component, (image, plane)) in planes.iter().zip(yuv).enumerate() {
+                let read = client.read(
+                    &device,
+                    image.image,
+                    (image.width, image.height, image.texel),
+                    Some((semaphore, signal_value)),
+                );
+                assert_eq!(
+                    read, *plane,
+                    "usage={usage:?} frame {index}: plane {component}"
+                );
+            }
+        }
+
+        // SAFETY: live textures and Vulkan images destroyed after reads complete.
+        unsafe {
+            for texture in wrapped_planes {
+                emberwave_texture_destroy(texture);
+            }
+            device.device_wait_idle().expect("idle");
+            for image in planes {
+                device.destroy_image(image.image, None);
+                device.free_memory(image.memory, None);
+            }
+        }
+    }
+
+    // SAFETY: live objects destroyed after all work completes.
+    unsafe {
+        emberwave_decoder_destroy(decoder);
+        emberwave_context_destroy(context);
+        device.destroy_semaphore(semaphore, None);
+        device.destroy_device(None);
+    }
+}

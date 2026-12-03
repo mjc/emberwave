@@ -99,6 +99,28 @@ pub mod shader_sources {
     /// Dedicated interior-only full-detail level-0 luma inverse shader
     /// (`tile_mode == 0`) with fp16-packed shared memory (`3280 B`).
     pub const IDWT_PLANE_Y_FULL: &str = include_str!("shaders/idwt_plane_y_full.wgsl");
+    /// Direct `r8unorm` plane-store variants of the fine-level texture inverse
+    /// shaders. Compiled only when the adapter supports `r8unorm` storage writes.
+    pub const IDWT_SUBGROUP_TEX_R8: &str = concat!(
+        include_str!("shaders/idwt_subgroup_tex.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_subgroup_tex_store.wgsl"),
+    );
+    pub const IDWT_SUBGROUP_TEX_L1_R8: &str = concat!(
+        include_str!("shaders/idwt_subgroup_tex_l1.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_subgroup_tex_l1_store.wgsl"),
+    );
+    pub const IDWT_PLANE_Y_LL_R8: &str = concat!(
+        include_str!("shaders/idwt_plane_y_ll.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_plane_y_ll_store.wgsl"),
+    );
+    pub const IDWT_PLANE_Y_FULL_R8: &str = concat!(
+        include_str!("shaders/idwt_plane_y_full.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_plane_y_full_store.wgsl"),
+    );
     /// Full-precision coarse-level counterpart (levels >= 2) with rgba32float
     /// storage and f32 workgroup memory. Not among [`ALL`].
     pub const IDWT_SUBGROUP_TEX_F32: &str = include_str!("shaders/idwt_subgroup_tex_f32.wgsl");

@@ -31,8 +31,8 @@ use super::layout::{
     TEXTURE_FP16_LEVELS, TexLevelParams, TransformLevel, YuvParams, band_atlas, grid_for,
 };
 use super::pipelines::{
-    CoarseTextureStages, DrawPipeline, PackedTextureStages, Pipelines, QuadStages,
-    dequant_quads_tex_stages, with_error_scope,
+    CoarseTextureStages, DrawPipeline, PackedTextureStages, Pipelines, QuadStages, ScopedError,
+    Stage, dequant_quads_tex_stages, with_error_scope, with_error_scope_kind,
 };
 use super::resources::{
     ConcealTarget, DecoderUploads, DequantTarget, FrameUpload, PreparedUpload, QuadBind,
@@ -224,6 +224,7 @@ enum FastTargetKind {
     #[default]
     None,
     Packed,
+    PlaneR8,
 }
 
 const MAX_CACHED_PLANES: usize = 48;
@@ -265,6 +266,8 @@ struct FastTiles {
     /// Coefficient textures. Present when this decoder runs the subgroup schedule.
     texture: Option<BandImages>,
     cull: PyramidCull,
+    /// Bind groups for direct plane-texture decodes keyed by `(views, tile_source)`.
+    cached_planes: Vec<CachedPlanes>,
     /// Bind groups for fast 8-bit `self.packed` decodes keyed by `tile_source`.
     cached_packed: Vec<(TileBindingKey, Arc<PlaneFill>)>,
     /// Output target kind of the most recent fast-tile frame; switching target
@@ -305,6 +308,12 @@ impl FastTiles {
             self.slot_full_mask &= !(1u8 << slot_index);
         }
     }
+}
+
+struct CachedPlanes {
+    views: [wgpu::TextureView; 3],
+    tile_source: TileBindingKey,
+    fill: Arc<PlaneFill>,
 }
 
 struct PreparedPlanes {
@@ -778,7 +787,11 @@ impl Decoder {
             .transpose()?;
         let texture_idwt_pipelines = context.texture_idwt_pipelines();
         if texture_idwt {
-            let _ = texture_idwt_pipelines.get_packed_texture(&device, native_f16)?;
+            if context.stores_planes() {
+                let _ = texture_idwt_pipelines.get_r8_texture(&device, native_f16)?;
+            } else {
+                let _ = texture_idwt_pipelines.get_packed_texture(&device, native_f16)?;
+            }
             let _ = texture_idwt_pipelines.get_texture_coarse(&device)?;
         }
         let tile_capacity_bytes = tile_plan
@@ -1009,6 +1022,7 @@ impl Decoder {
                     slot_generations: [0; super::resources::MAX_UPLOAD_RING_SLOTS],
                     texture: band_images,
                     cull: PyramidCull::default(),
+                    cached_planes: Vec::new(),
                     cached_packed: Vec::new(),
                     last_target: FastTargetKind::None,
                     quad_dirty_ballots: quads.dirty_ballots,
@@ -2170,19 +2184,73 @@ impl Decoder {
     /// How the planes get into `targets`: stored by the inverse transform
     /// where this decoder can store them and every texture and view allows
     /// `STORAGE_BINDING`, and copied otherwise (decisions D41, D52).
+    #[cfg(test)]
     fn plane_fill(&self, targets: [&wgpu::TextureView; 3]) -> Result<PlaneFill, GpuError> {
+        self.plane_fill_with_tiles(targets, TileBindingKey::SharedTileIds)
+    }
+
+    fn plane_fill_with_tiles(
+        &self,
+        targets: [&wgpu::TextureView; 3],
+        tile_source: TileBindingKey,
+    ) -> Result<PlaneFill, GpuError> {
+        let storage = wgpu::TextureUsages::STORAGE_BINDING;
+        let all_storage = self.stores_planes()
+            && targets
+                .iter()
+                .all(|target| target.texture().usage().contains(storage));
+        if !all_storage {
+            return Ok(PlaneFill::Copy);
+        }
+        let all_copy = targets.iter().all(|target| {
+            target
+                .texture()
+                .usage()
+                .contains(wgpu::TextureUsages::COPY_DST)
+        });
+
+        if self.texture_idwt && self.fast.is_some() {
+            let stages = self
+                .texture_idwt_pipelines
+                .get_r8_texture(&self.device, self.native_f16)?;
+            let coarse_stages = self
+                .texture_idwt_pipelines
+                .get_texture_coarse(&self.device)?;
+            let yuv420_plane_y = self.assembler.layout().chroma() == ChromaSubsampling::Yuv420;
+            let (plane_stage, plane_ll_stage, plane_full_stage) = if yuv420_plane_y {
+                (
+                    &stages.plane_y,
+                    Some(&stages.plane_y_ll),
+                    Some(&stages.plane_y_full),
+                )
+            } else {
+                (&stages.plane, None, None)
+            };
+            return match self.bind_texture_planes(
+                &stages.ll_out,
+                plane_stage,
+                plane_ll_stage,
+                plane_full_stage,
+                &stages.mixed,
+                &coarse_stages,
+                targets,
+                yuv420_plane_y,
+                tile_source,
+            ) {
+                Ok(fill) => Ok(fill),
+                Err(ScopedError::Validation(_)) if all_copy => Ok(PlaneFill::Copy),
+                Err(ScopedError::Validation(message)) => Err(GpuError::Texture(format!(
+                    "a target view is unsuitable for plane stores: {message}"
+                ))),
+                Err(ScopedError::Device(error)) => Err(error),
+            };
+        }
+
         let Some(stage) = &self.pipelines.idwt_planes else {
             return Ok(PlaneFill::Copy);
         };
-        let storage = wgpu::TextureUsages::STORAGE_BINDING;
-        if !targets
-            .iter()
-            .all(|target| target.texture().usage().contains(storage))
-        {
-            return Ok(PlaneFill::Copy);
-        }
         let [y, cb, cr] = targets;
-        Ok(with_error_scope(&self.device, || {
+        match with_error_scope_kind(&self.device, || {
             let bind_groups: Box<[Option<wgpu::BindGroup>; DECOMPOSITION_LEVELS]> =
                 Box::new(std::array::from_fn(|index| {
                     let level = &self.idwt_stages[index];
@@ -2227,16 +2295,230 @@ impl Decoder {
                 bind_groups,
                 fast_tiles: false,
             }
-        })
-        .unwrap_or(PlaneFill::Copy))
+        }) {
+            Ok(fill) => Ok(fill),
+            Err(ScopedError::Validation(_)) if all_copy => Ok(PlaneFill::Copy),
+            Err(ScopedError::Validation(message)) => Err(GpuError::Texture(format!(
+                "a target view is unsuitable for plane stores: {message}"
+            ))),
+            Err(ScopedError::Device(error)) => Err(error),
+        }
     }
 
     fn plane_fill_cached(
         &mut self,
         targets: [&wgpu::TextureView; 3],
-        _tile_source: TileBindingKey,
+        tile_source: TileBindingKey,
     ) -> Result<Arc<PlaneFill>, GpuError> {
-        Ok(Arc::new(self.plane_fill(targets)?))
+        if let Some(cached) = self.fast.as_ref().and_then(|fast| {
+            fast.cached_planes.iter().find(|entry| {
+                entry.tile_source == tile_source
+                    && entry.views[0] == *targets[0]
+                    && entry.views[1] == *targets[1]
+                    && entry.views[2] == *targets[2]
+            })
+        }) {
+            return Ok(Arc::clone(&cached.fill));
+        }
+        let fill = Arc::new(self.plane_fill_with_tiles(targets, tile_source)?);
+        if let PlaneFill::Store {
+            fast_tiles: true, ..
+        } = *fill
+        {
+            if let Some(fast) = &mut self.fast {
+                if let TileBindingKey::UmaSlot {
+                    slot_index,
+                    generation,
+                } = tile_source
+                {
+                    fast.cached_planes.retain(|entry| {
+                        !matches!(
+                            entry.tile_source,
+                            TileBindingKey::UmaSlot {
+                                slot_index: s,
+                                generation: g,
+                            } if s == slot_index && g != generation
+                        )
+                    });
+                }
+                if fast.cached_planes.len() >= MAX_CACHED_PLANES {
+                    fast.cached_planes.remove(0);
+                }
+                fast.cached_planes.push(CachedPlanes {
+                    views: targets.map(Clone::clone),
+                    tile_source,
+                    fill: Arc::clone(&fill),
+                });
+            }
+        }
+        Ok(fill)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_texture_planes(
+        &self,
+        ll_stage: &Stage,
+        plane_stage: &Stage,
+        plane_ll_stage: Option<&Stage>,
+        plane_full_stage: Option<&Stage>,
+        mixed_stage: &Stage,
+        coarse_stages: &CoarseTextureStages,
+        targets: [&wgpu::TextureView; 3],
+        yuv420_plane_y: bool,
+        tile_source: TileBindingKey,
+    ) -> Result<PlaneFill, ScopedError> {
+        let fast = self.fast.as_ref().expect("fast tiles");
+        let images = fast.texture.as_ref().expect("texture idwt images");
+        let (tile_buffer, tile_base_offset) = match tile_source {
+            TileBindingKey::SharedTileIds => (&fast.tile_ids, 0),
+            TileBindingKey::UmaSlot { slot_index, .. } => {
+                let slot = self.uploads.slot(slot_index);
+                (slot.storage_buffer(), slot.tiles_offset)
+            }
+        };
+        let planes = targets;
+        with_error_scope_kind(&self.device, || {
+            let bind_groups = Box::new(std::array::from_fn(|index| {
+                let level = &self.idwt_stages[index];
+                let region = &fast.regions[index];
+                let decomposition = DECOMPOSITION_LEVELS - 1 - index;
+                let tile_binding = wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: tile_buffer,
+                        offset: tile_base_offset + region.offset,
+                        size: std::num::NonZeroU64::new(region.size),
+                    }),
+                };
+                if decomposition >= TEXTURE_FP16_LEVELS {
+                    let ll_in = if index == 0 {
+                        &images.dummy_sampled
+                    } else {
+                        &images.lowpass_f32_view[(index - 1) % 2]
+                    };
+                    let (ll_out, stage_layout, label) = if decomposition == TEXTURE_FP16_LEVELS {
+                        (
+                            &images.lowpass_f16_l2_view,
+                            &coarse_stages.f16_out.layout,
+                            "idwt texture f32 to f16",
+                        )
+                    } else {
+                        (
+                            &images.lowpass_f32_view[index % 2],
+                            &coarse_stages.f32_out.layout,
+                            "idwt texture f32",
+                        )
+                    };
+                    let coded = if decomposition < CODED_FP16_LEVELS {
+                        &images.coded_f16_view
+                    } else {
+                        &images.coded_f32_view
+                    };
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(label),
+                        layout: stage_layout,
+                        entries: &[
+                            entry(2, &level.params),
+                            tile_binding,
+                            texture(10, coded),
+                            texture(11, ll_in),
+                            texture(12, ll_out),
+                            entry(13, &images.tex_params[index]),
+                        ],
+                    }))
+                } else if decomposition == 0 {
+                    let entries: &[wgpu::BindGroupEntry<'_>] = if yuv420_plane_y {
+                        &[
+                            entry(2, &level.params),
+                            texture(3, planes[0]),
+                            tile_binding,
+                            texture(10, &images.coded_f16_view),
+                            texture(11, &images.lowpass_f16_view),
+                            entry(13, &images.tex_params[index]),
+                        ]
+                    } else {
+                        &[
+                            entry(2, &level.params),
+                            texture(3, planes[0]),
+                            texture(4, planes[1]),
+                            texture(5, planes[2]),
+                            tile_binding,
+                            texture(10, &images.coded_f16_view),
+                            texture(11, &images.lowpass_f16_view),
+                            entry(13, &images.tex_params[index]),
+                        ]
+                    };
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("idwt texture plane"),
+                        layout: &plane_stage.layout,
+                        entries,
+                    }))
+                } else if level.writes_plane {
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("idwt texture"),
+                        layout: &mixed_stage.layout,
+                        entries: &[
+                            entry(2, &level.params),
+                            texture(3, planes[0]),
+                            texture(4, planes[1]),
+                            texture(5, planes[2]),
+                            tile_binding,
+                            texture(10, &images.coded_f16_view),
+                            texture(11, &images.lowpass_f16_l2_view),
+                            texture(12, &images.lowpass_f16_view),
+                            entry(13, &images.tex_params[index]),
+                        ],
+                    }))
+                } else {
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("idwt texture ll"),
+                        layout: &ll_stage.layout,
+                        entries: &[
+                            entry(2, &level.params),
+                            tile_binding,
+                            texture(10, &images.coded_f16_view),
+                            texture(11, &images.lowpass_f16_l2_view),
+                            texture(12, &images.lowpass_f16_view),
+                            entry(13, &images.tex_params[index]),
+                        ],
+                    }))
+                }
+            }));
+            let plane_y_masked_bind_group = yuv420_plane_y.then(|| {
+                let l0_index = DECOMPOSITION_LEVELS - 1;
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("idwt texture plane y masked"),
+                    layout: &plane_stage.layout,
+                    entries: &[
+                        entry(2, &self.idwt_stages[l0_index].params),
+                        texture(3, planes[0]),
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: tile_buffer,
+                                offset: tile_base_offset + fast.l0_masked_region.offset,
+                                size: std::num::NonZeroU64::new(fast.l0_masked_region.size),
+                            }),
+                        },
+                        texture(10, &images.coded_f16_view),
+                        texture(11, &images.lowpass_f16_view),
+                        entry(13, &images.tex_params[l0_index]),
+                    ],
+                })
+            });
+            PlaneFill::Store {
+                pipeline: plane_stage.pipeline.clone(),
+                plane_y_full_pipeline: plane_full_stage.map(|stage| stage.pipeline.clone()),
+                plane_y_ll_pipeline: plane_ll_stage.map(|stage| stage.pipeline.clone()),
+                ll_pipeline: Some(ll_stage.pipeline.clone()),
+                coarse_pipeline: Some(coarse_stages.f32_out.pipeline.clone()),
+                coarse_f16_pipeline: Some(coarse_stages.f16_out.pipeline.clone()),
+                mixed_pipeline: Some(mixed_stage.pipeline.clone()),
+                plane_y_masked_bind_group,
+                bind_groups,
+                fast_tiles: true,
+            }
+        })
     }
 
     /// Cached fast 8-bit `self.packed` texture-inverse bind groups keyed by
@@ -2452,12 +2734,10 @@ impl Decoder {
                 Some(PlaneFill::Store {
                     fast_tiles: false, ..
                 }) => FastTargetKind::None,
-                Some(
-                    PlaneFill::Store {
-                        fast_tiles: true, ..
-                    }
-                    | PlaneFill::Copy,
-                ) => {
+                Some(PlaneFill::Store {
+                    fast_tiles: true, ..
+                }) => FastTargetKind::PlaneR8,
+                Some(PlaneFill::Copy) => {
                     if self.texture_idwt {
                         FastTargetKind::Packed
                     } else {
@@ -2465,13 +2745,15 @@ impl Decoder {
                     }
                 }
                 None => {
-                    let stores_r8 = self.pipelines.idwt_planes.is_some()
+                    let stores_r8 = self.stores_planes()
                         && targets.iter().all(|t| {
                             t.texture()
                                 .usage()
                                 .contains(wgpu::TextureUsages::STORAGE_BINDING)
                         });
-                    if !stores_r8 && self.texture_idwt {
+                    if stores_r8 && self.texture_idwt {
+                        FastTargetKind::PlaneR8
+                    } else if !stores_r8 && self.texture_idwt {
                         FastTargetKind::Packed
                     } else {
                         FastTargetKind::None
@@ -3138,9 +3420,20 @@ impl Decoder {
 
     /// An error unless `targets` show three different textures in
     /// [`PLANE_FORMAT`] that the Y, Cb and Cr planes, in that order, can be
-    /// copied into (or stored into on Metal with `STORAGE_BINDING`).
+    /// copied into (or stored into with `STORAGE_BINDING` where supported).
     fn check_plane_targets(&self, targets: [&wgpu::TextureView; 3]) -> Result<(), GpuError> {
-        let usage = wgpu::TextureUsages::COPY_DST;
+        let can_store = self.stores_planes()
+            && targets.iter().all(|target| {
+                target
+                    .texture()
+                    .usage()
+                    .contains(wgpu::TextureUsages::STORAGE_BINDING)
+            });
+        let usage = if can_store {
+            wgpu::TextureUsages::STORAGE_BINDING
+        } else {
+            wgpu::TextureUsages::COPY_DST
+        };
         for (component, target) in Component::ALL.into_iter().zip(targets) {
             let texture = target.texture();
             let size = self.layout().plane_size(component);
@@ -4612,12 +4905,23 @@ mod tests {
             // Textures of R8 storage need the adapter's own format features.
             return;
         }
-        // In 4:2:0 the planes end at levels 1 and 0, the last two of five.
         match fill(&textures([store; 3]), &plain) {
-            PlaneFill::Store { bind_groups, .. } => assert_eq!(
-                bind_groups.iter().map(Option::is_some).collect::<Vec<_>>(),
-                [false, false, false, true, true]
-            ),
+            PlaneFill::Store {
+                bind_groups,
+                fast_tiles,
+                ..
+            } => {
+                let expected = if fast_tiles {
+                    vec![true; DECOMPOSITION_LEVELS]
+                } else {
+                    // In 4:2:0 the portable path stores planes at levels 1 and 0.
+                    vec![false, false, false, true, true]
+                };
+                assert_eq!(
+                    bind_groups.iter().map(Option::is_some).collect::<Vec<_>>(),
+                    expected
+                );
+            }
             PlaneFill::Copy => panic!("textures that take stores are copied into"),
         }
         assert!(matches!(

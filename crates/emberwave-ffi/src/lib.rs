@@ -752,8 +752,17 @@ struct Wrapping<'a> {
     /// Whether an encoder reads the texture, rather than a decoder fill it.
     read: bool,
     /// Whether the decoder stores planes into textures (decision D52), as
-    /// it does on Metal only. Read where Metal textures are wrapped.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+    /// it does on Metal and Vulkan adapters supporting 8-bit storage textures.
+    #[cfg_attr(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "android",
+            all(windows, target_pointer_width = "64")
+        )),
+        allow(dead_code)
+    )]
     stores_planes: bool,
 }
 
@@ -3876,21 +3885,31 @@ mod vulkan {
                 usage |= use_;
             }
         }
+        if !wrapping.read
+            && matches!(wrapping.holds, Holds::Plane(_))
+            && wrapping.stores_planes
+            && flags.contains(vk::ImageUsageFlags::STORAGE)
+        {
+            usage |= wgpu::TextureUsages::STORAGE_BINDING;
+        }
         // An encode only samples the image (decision D62).
         if !wrapping.read {
             let copies = usage.contains(wgpu::TextureUsages::COPY_DST);
+            let stores = usage.contains(wgpu::TextureUsages::STORAGE_BINDING);
             let fillable = match wrapping.holds {
                 Holds::Picture => {
                     (copies && (width * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
                         || usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
                 }
-                Holds::Plane(_) | Holds::Chroma => copies,
+                Holds::Plane(_) => copies || stores,
+                Holds::Chroma => copies,
             };
             if !fillable {
                 return Err(Failure::argument(
-                    "neither a copy nor a draw can fill the image: a copy needs \
+                    "neither a copy, store nor draw can fill the image: a copy needs \
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT (and for the picture a width of a multiple \
-                     of 64 pixels), a draw of the picture VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT",
+                     of 64 pixels), a plane store VK_IMAGE_USAGE_STORAGE_BIT when supported, \
+                     and a draw of the picture VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT",
                 ));
             }
         }

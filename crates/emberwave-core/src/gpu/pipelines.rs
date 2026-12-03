@@ -170,6 +170,20 @@ fn dequant_quad_stages(
     })
 }
 
+/// The fine-level texture inverse stages that store directly into plane textures:
+/// level 1 without plane writes uses `ll_out`, level 0 uses `plane` (or Y-only
+/// `plane_y` / `plane_y_full` / `plane_y_ll` for YUV420), and level 1 with
+/// chroma planes uses `mixed` (`main` in `idwt_subgroup_tex_l1_store.wgsl`).
+#[derive(Debug)]
+pub(crate) struct TextureStages {
+    pub ll_out: Stage,
+    pub plane: Stage,
+    pub mixed: Stage,
+    pub plane_y: Stage,
+    pub plane_y_ll: Stage,
+    pub plane_y_full: Stage,
+}
+
 /// The fine-level texture inverse stages that pack 8-bit samples into `self.packed`.
 #[derive(Debug)]
 pub(crate) struct PackedTextureStages {
@@ -207,6 +221,121 @@ pub(crate) fn texture_shader_with_native_f16(source: &str, count: usize) -> Stri
     let rewritten = format!("enable f16;\n{body}");
     debug_assert_ne!(rewritten, format!("enable f16;\n{source}"));
     rewritten
+}
+
+pub(crate) fn idwt_texture_stages(
+    device: &wgpu::Device,
+    shader_f16: bool,
+) -> Result<TextureStages, GpuError> {
+    let (l1_source, plane_y_ll_source, plane_y_full_source): (
+        Cow<'static, str>,
+        Cow<'static, str>,
+        Cow<'static, str>,
+    ) = if shader_f16 {
+        (
+            texture_shader_with_native_f16(shader_sources::IDWT_SUBGROUP_TEX_L1_R8, 820).into(),
+            texture_shader_with_native_f16(shader_sources::IDWT_PLANE_Y_LL_R8, 420).into(),
+            texture_shader_with_native_f16(shader_sources::IDWT_PLANE_Y_FULL_R8, 820).into(),
+        )
+    } else {
+        (
+            shader_sources::IDWT_SUBGROUP_TEX_L1_R8.into(),
+            shader_sources::IDWT_PLANE_Y_LL_R8.into(),
+            shader_sources::IDWT_PLANE_Y_FULL_R8.into(),
+        )
+    };
+    with_error_scope(device, || {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("idwt texture r8"),
+            source: wgpu::ShaderSource::Wgsl(shader_sources::IDWT_SUBGROUP_TEX_R8.into()),
+        });
+        let l1_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("idwt texture r8 l1"),
+            source: wgpu::ShaderSource::Wgsl(l1_source),
+        });
+        let ll_out = create_stage_with_module(
+            device,
+            &l1_module,
+            "idwt texture r8 ll",
+            "main_ll_out",
+            &[
+                uniform_entry(2),
+                storage_entry(9, true),
+                sampled_array_entry(10),
+                sampled_array_entry(11),
+                storage_array_entry(12, wgpu::TextureFormat::Rgba16Float),
+                uniform_entry(13),
+            ],
+        );
+        let plane = create_stage_with_module(
+            device,
+            &module,
+            "idwt texture r8 plane",
+            "main_plane",
+            &[
+                uniform_entry(2),
+                plane_entry(3, PLANE_FORMAT),
+                plane_entry(4, PLANE_FORMAT),
+                plane_entry(5, PLANE_FORMAT),
+                storage_entry(9, true),
+                sampled_array_entry(10),
+                sampled_array_entry(11),
+                uniform_entry(13),
+            ],
+        );
+        let mixed = create_stage_with_module(
+            device,
+            &l1_module,
+            "idwt texture r8",
+            "main",
+            &[
+                uniform_entry(2),
+                plane_entry(3, PLANE_FORMAT),
+                plane_entry(4, PLANE_FORMAT),
+                plane_entry(5, PLANE_FORMAT),
+                storage_entry(9, true),
+                sampled_array_entry(10),
+                sampled_array_entry(11),
+                storage_array_entry(12, wgpu::TextureFormat::Rgba16Float),
+                uniform_entry(13),
+            ],
+        );
+        let plane_y_entries = [
+            uniform_entry(2),
+            plane_entry(3, PLANE_FORMAT),
+            storage_entry(9, true),
+            sampled_array_entry(10),
+            sampled_array_entry(11),
+            uniform_entry(13),
+        ];
+        let plane_y = create_stage_with_module(
+            device,
+            &module,
+            "idwt texture r8 plane y",
+            "main_plane_y",
+            &plane_y_entries,
+        );
+        let plane_y_ll = create_stage(
+            device,
+            "idwt texture r8 plane y ll",
+            &plane_y_ll_source,
+            &plane_y_entries,
+        );
+        let plane_y_full = create_stage(
+            device,
+            "idwt texture r8 plane y full",
+            &plane_y_full_source,
+            &plane_y_entries,
+        );
+        TextureStages {
+            ll_out,
+            plane,
+            mixed,
+            plane_y,
+            plane_y_ll,
+            plane_y_full,
+        }
+    })
 }
 
 pub(crate) fn idwt_packed_texture_stages(

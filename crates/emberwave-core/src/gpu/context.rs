@@ -7,8 +7,8 @@ use super::GpuError;
 use super::decoder::PLANE_FORMAT;
 use super::pipelines::{
     CoarseTextureStages, EncoderPipelines, PackedTextureStages, Pipelines, RgbStages, Stage,
-    conceal_quads_tex_stage, conceal_stage, idwt_packed_texture_stages, idwt_texture_coarse_stages,
-    with_error_scope,
+    TextureStages, conceal_quads_tex_stage, conceal_stage, idwt_packed_texture_stages,
+    idwt_texture_coarse_stages, idwt_texture_stages, with_error_scope,
 };
 use super::resources::CachedUmaAllocator;
 
@@ -569,11 +569,22 @@ impl GpuContext {
 /// decoders and built on first use.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TextureIdwtPipelines {
+    r8_texture: Arc<Mutex<Option<Arc<TextureStages>>>>,
     packed_texture: Arc<Mutex<Option<Arc<PackedTextureStages>>>>,
     texture_coarse: Arc<Mutex<Option<Arc<CoarseTextureStages>>>>,
 }
 
 impl TextureIdwtPipelines {
+    /// The texture-schedule pipelines storing 8-bit samples directly into
+    /// `r8unorm` plane textures.
+    pub(crate) fn get_r8_texture(
+        &self,
+        device: &wgpu::Device,
+        shader_f16: bool,
+    ) -> Result<Arc<TextureStages>, GpuError> {
+        cached(&self.r8_texture, || idwt_texture_stages(device, shader_f16))
+    }
+
     /// The texture-schedule pipelines packing 8-bit samples into `packed`.
     pub(crate) fn get_packed_texture(
         &self,
@@ -637,17 +648,17 @@ impl RgbPipelines {
 }
 
 /// Whether the decoders can store the planes into textures on `adapter`, once
-/// its device has the adapter's own format features: on Metal, whose GPUs
-/// write 8-bit storage textures (decision D52). Other adapters may write
-/// them too, but only Metal's gain was measured, and WARP, which runs the
-/// Windows tests, has crashed on shaders that the others ran: they keep the
-/// copies.
+/// its device has the adapter's own format features: on Metal and Vulkan
+/// adapters whose GPUs write 8-bit storage textures (decision D52). DX12/WARP
+/// keeps copies.
 fn stores_planes(adapter: &wgpu::Adapter) -> bool {
     let format = adapter.get_texture_format_features(PLANE_FORMAT);
-    adapter.get_info().backend == wgpu::Backend::Metal
-        && adapter
-            .features()
-            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    matches!(
+        adapter.get_info().backend,
+        wgpu::Backend::Metal | wgpu::Backend::Vulkan
+    ) && adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
         && format
             .allowed_usages
             .contains(wgpu::TextureUsages::STORAGE_BINDING)
