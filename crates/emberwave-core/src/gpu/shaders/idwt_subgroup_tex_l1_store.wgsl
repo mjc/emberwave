@@ -29,9 +29,7 @@ fn store_plane_quad(z: u32, x: u32, y: u32, full_tile: bool, pw: u32, ph: u32, r
             textureStore(plane_y, vec2<u32>(x + 0u, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0));
             textureStore(plane_y, vec2<u32>(x + 1u, y + 1u), vec4<f32>(r.w, 0.0, 0.0, 1.0));
         }
-        return;
-    }
-    if (z == 1u) {
+    } else if (z == 1u) {
         if (x < pw && y < ph) { textureStore(plane_cb, vec2<u32>(x, y), vec4<f32>(r.x, 0.0, 0.0, 1.0)); }
         if (x + 1u < pw && y < ph) { textureStore(plane_cb, vec2<u32>(x + 1u, y), vec4<f32>(r.y, 0.0, 0.0, 1.0)); }
         if (x < pw && y + 1u < ph) { textureStore(plane_cb, vec2<u32>(x, y + 1u), vec4<f32>(r.z, 0.0, 0.0, 1.0)); }
@@ -57,9 +55,6 @@ fn main(
     let mask = select((packed_id >> 25u) & 7u, (packed_id >> 12u) & 7u, wg.x == 1u);
     let z = (packed_id >> 28u) & 3u;
     let tile_mode = packed_id >> 30u;
-    let is_plane = params.comps[z].is_plane == 1u;
-    let pw = params.comps[z].plane_width;
-    let ph = params.comps[z].plane_height;
     let tile_x = i32(tile_ix * 64u) + i32(wg.x) * 32;
     let tile_y = i32(tile_iy * 32u);
     let iw = i32(params.image_width);
@@ -74,12 +69,15 @@ fn main(
 
     let row = tid >> 2u;
     let c = tid & 3u;
+    let is_plane = params.comps[z].is_plane == 1u;
     if (is_plane) {
-        let normed = array<vec4<f32>, 4>(
-            plane_norm(raw[0]),
-            plane_norm(raw[1]),
-            plane_norm(raw[2]),
-            plane_norm(raw[3]),
+        let pw = params.comps[z].plane_width;
+        let ph = params.comps[z].plane_height;
+        let normed = Quads4(
+            plane_norm(raw.q0),
+            plane_norm(raw.q1),
+            plane_norm(raw.q2),
+            plane_norm(raw.q3),
         );
         let quads = transpose_quads_4x4(c, normed);
         let base_x = u32(tile_x) + 2u * c;
@@ -87,29 +85,14 @@ fn main(
         let full_tile = (u32(tile_x) + 32u <= pw) && (u32(tile_y) + 32u <= ph);
         let n_quads = 4u + min(pw, 0u);
         for (var s = 0u; s < n_quads; s = s + 1u) {
-            store_plane_quad(z, base_x + 8u * s, base_y, full_tile, pw, ph, quads[s]);
+            let q = select(
+                select(quads.q0, quads.q1, s == 1u),
+                select(quads.q2, quads.q3, s == 3u),
+                s >= 2u,
+            );
+            store_plane_quad(z, base_x + 8u * s, base_y, full_tile, pw, ph, q);
         }
-        return;
-    }
-
-    let quads = transpose_quads_4x4(c, raw);
-
-    let qx = (u32(tile_x) >> 1u) + c;
-    let qy = (u32(tile_y) >> 1u) + row;
-    let qw = params.image_width >> 1u;
-    let qh = params.image_height >> 1u;
-    if (qy < qh) {
-        if (qx + 0u < qw) {
-            textureStore(ll_out, vec2<u32>(qx + 0u, qy), i32(z), quads[0]);
-        }
-        if (qx + 4u < qw) {
-            textureStore(ll_out, vec2<u32>(qx + 4u, qy), i32(z), quads[1]);
-        }
-        if (qx + 8u < qw) {
-            textureStore(ll_out, vec2<u32>(qx + 8u, qy), i32(z), quads[2]);
-        }
-        if (qx + 12u < qw) {
-            textureStore(ll_out, vec2<u32>(qx + 12u, qy), i32(z), quads[3]);
-        }
+    } else {
+        store_ll_out(z, tile_x, tile_y, row, c, transpose_quads_4x4(c, raw));
     }
 }

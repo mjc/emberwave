@@ -9,13 +9,13 @@ fn plane_norm(v: vec4<f32>) -> vec4<f32> {
     return round(clamp(v + vec4<f32>(DC_SHIFT), vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) * (1.0 / 255.0);
 }
 
-fn inverse_transform8x2_cols(tid: u32) -> array<vec4<f32>, 4> {
+fn inverse_transform8x2_cols(tid: u32) -> Quads4 {
     let raw = inverse_transform8x2_cols_raw(tid);
-    let normed = array<vec4<f32>, 4>(
-        plane_norm(raw[0]),
-        plane_norm(raw[1]),
-        plane_norm(raw[2]),
-        plane_norm(raw[3]),
+    let normed = Quads4(
+        plane_norm(raw.q0),
+        plane_norm(raw.q1),
+        plane_norm(raw.q2),
+        plane_norm(raw.q3),
     );
     return transpose_quads_4x4(tid & 3u, normed);
 }
@@ -63,8 +63,8 @@ fn main(
     let c = tid & 3u;
     let base_x = u32(tile_x) + 2u * c;
     let base_y = u32(tile_y) + 2u * row;
-    store_plane_quad_y_full(base_x + 0u, base_y, quads[0]);
-    store_plane_quad_y_full(base_x + 8u, base_y, quads[1]);
-    store_plane_quad_y_full(base_x + 16u, base_y, quads[2]);
-    store_plane_quad_y_full(base_x + 24u, base_y, quads[3]);
+    store_plane_quad_y_full(base_x + 0u, base_y, quads.q0);
+    store_plane_quad_y_full(base_x + 8u, base_y, quads.q1);
+    store_plane_quad_y_full(base_x + 16u, base_y, quads.q2);
+    store_plane_quad_y_full(base_x + 24u, base_y, quads.q3);
 }

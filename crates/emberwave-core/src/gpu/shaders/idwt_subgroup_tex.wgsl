@@ -36,6 +36,13 @@ struct TexLevelParams {
     pad2: u32,
 }
 
+struct Quads4 {
+    q0: vec4<f32>,
+    q1: vec4<f32>,
+    q2: vec4<f32>,
+    q3: vec4<f32>,
+}
+
 @group(0) @binding(1) var<storage, read_write> packed: array<u32>;
 @group(0) @binding(2) var<uniform> params: LevelParams;
 @group(0) @binding(9) var<storage, read> tile_ids: array<u32>;
@@ -508,7 +515,7 @@ fn inverse_transform4x2_ll(tid: u32) {
 fn inverse_transform8x2_cols_raw(
     tid: u32,
     ll_only: bool,
-) -> array<vec4<f32>, 4> {
+) -> Quads4 {
     let row = tid >> 2u;
     let c = tid & 3u;
     let x0 = c * 8u;
@@ -601,14 +608,14 @@ fn inverse_transform8x2_cols_raw(
     let q1 = vec4<f32>(v6.x, v7.x, v6.y, v7.y);
     let q2 = vec4<f32>(v8.x, v9.x, v8.y, v9.y);
     let q3 = vec4<f32>(v10.x, v11.x, v10.y, v11.y);
-    return array<vec4<f32>, 4>(q0, q1, q2, q3);
+    return Quads4(q0, q1, q2, q3);
 }
 
-fn transpose_quads_4x4(c: u32, raw: array<vec4<f32>, 4>) -> array<vec4<f32>, 4> {
-    var q0 = raw[0];
-    var q1 = raw[1];
-    var q2 = raw[2];
-    var q3 = raw[3];
+fn transpose_quads_4x4(c: u32, raw: Quads4) -> Quads4 {
+    var q0 = raw.q0;
+    var q1 = raw.q1;
+    var q2 = raw.q2;
+    var q3 = raw.q3;
 
     let b0 = (c & 1u) != 0u;
     let b1 = (c & 2u) != 0u;
@@ -635,10 +642,10 @@ fn transpose_quads_4x4(c: u32, raw: array<vec4<f32>, 4>) -> array<vec4<f32>, 4> 
         }
     }
 
-    return array<vec4<f32>, 4>(q0, q1, q2, q3);
+    return Quads4(q0, q1, q2, q3);
 }
 
-fn inverse_transform8x2_cols(tid: u32, ll_only: bool) -> array<vec4<f32>, 4> {
+fn inverse_transform8x2_cols(tid: u32, ll_only: bool) -> Quads4 {
     let raw = inverse_transform8x2_cols_raw(tid, ll_only);
     return transpose_quads_4x4(tid & 3u, raw);
 }
@@ -671,33 +678,32 @@ fn store_packed_8x2(
         packed[off0 + 1u] = w1_r0;
         packed[off1] = w0_r1;
         packed[off1 + 1u] = w1_r1;
-        return;
-    }
-    let pw = comp.plane_width;
-    let ph = comp.plane_height;
-    if (x0 >= pw) {
-        return;
-    }
-    let rem0 = min(pw - x0, 4u);
-    let m0 = 0xffffffffu >> (8u * (4u - rem0));
-    let has_w1 = x0 + 4u < pw;
-    var m1 = 0u;
-    if (has_w1) {
-        let rem1 = min(pw - (x0 + 4u), 4u);
-        m1 = 0xffffffffu >> (8u * (4u - rem1));
-    }
-    if (y0 < ph) {
-        let off0 = comp.image_offset + y0 * stride + word_x;
-        packed[off0] = w0_r0 & m0;
-        if (has_w1) {
-            packed[off0 + 1u] = w1_r0 & m1;
-        }
-    }
-    if (y0 + 1u < ph) {
-        let off1 = comp.image_offset + (y0 + 1u) * stride + word_x;
-        packed[off1] = w0_r1 & m0;
-        if (has_w1) {
-            packed[off1 + 1u] = w1_r1 & m1;
+    } else {
+        let pw = comp.plane_width;
+        let ph = comp.plane_height;
+        if (x0 < pw) {
+            let rem0 = min(pw - x0, 4u);
+            let m0 = 0xffffffffu >> (8u * (4u - rem0));
+            let has_w1 = x0 + 4u < pw;
+            var m1 = 0u;
+            if (has_w1) {
+                let rem1 = min(pw - (x0 + 4u), 4u);
+                m1 = 0xffffffffu >> (8u * (4u - rem1));
+            }
+            if (y0 < ph) {
+                let off0 = comp.image_offset + y0 * stride + word_x;
+                packed[off0] = w0_r0 & m0;
+                if (has_w1) {
+                    packed[off0 + 1u] = w1_r0 & m1;
+                }
+            }
+            if (y0 + 1u < ph) {
+                let off1 = comp.image_offset + (y0 + 1u) * stride + word_x;
+                packed[off1] = w0_r1 & m0;
+                if (has_w1) {
+                    packed[off1 + 1u] = w1_r1 & m1;
+                }
+            }
         }
     }
 }
@@ -787,7 +793,6 @@ fn main_packed(
     let mask = select((packed_id >> 25u) & 7u, (packed_id >> 12u) & 7u, wg.x == 1u);
     let z = (packed_id >> 28u) & 3u;
     let tile_mode = packed_id >> 30u;
-    let comp = params.comps[z];
     let tile_x = i32(tile_ix * 64u) + i32(wg.x) * 32;
     let tile_y = i32(tile_iy * 32u);
     let iw = i32(params.image_width);
@@ -800,12 +805,13 @@ fn main_packed(
     fill_shared_tile(z, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
     let quads = inverse_transform8x2_cols_raw(tid, ll_only);
 
+    let comp = params.comps[z];
     let row = tid >> 2u;
     let c = tid & 3u;
     let x0 = u32(tile_x) + 8u * c;
     let y0 = u32(tile_y) + 2u * row;
     let full_tile = (u32(tile_x) + 32u <= comp.plane_width) && (u32(tile_y) + 32u <= comp.plane_height);
-    store_packed_8x2(comp, x0, y0, full_tile, quads[0], quads[1], quads[2], quads[3]);
+    store_packed_8x2(comp, x0, y0, full_tile, quads.q0, quads.q1, quads.q2, quads.q3);
 }
 
 @compute @workgroup_size(64)
@@ -818,7 +824,6 @@ fn main_packed_y(
     let tile_iy = (packed_id >> 16u) & 0x1FFu;
     let mask = select((packed_id >> 25u) & 7u, (packed_id >> 12u) & 7u, wg.x == 1u);
     let tile_mode = packed_id >> 30u;
-    let comp = params.comps[0];
     let tile_x = i32(tile_ix * 64u) + i32(wg.x) * 32;
     let tile_y = i32(tile_iy * 32u);
     let iw = i32(params.image_width);
@@ -831,10 +836,11 @@ fn main_packed_y(
     fill_shared_tile(0u, tile_x, tile_y, iw, ih, tid, tile_mode, mask, ll_only);
     let quads = inverse_transform8x2_cols_raw(tid, ll_only);
 
+    let comp = params.comps[0];
     let row = tid >> 2u;
     let c = tid & 3u;
     let x0 = u32(tile_x) + 8u * c;
     let y0 = u32(tile_y) + 2u * row;
     let full_tile = (u32(tile_x) + 32u <= comp.plane_width) && (u32(tile_y) + 32u <= comp.plane_height);
-    store_packed_8x2(comp, x0, y0, full_tile, quads[0], quads[1], quads[2], quads[3]);
+    store_packed_8x2(comp, x0, y0, full_tile, quads.q0, quads.q1, quads.q2, quads.q3);
 }

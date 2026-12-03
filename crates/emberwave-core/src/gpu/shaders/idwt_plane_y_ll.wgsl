@@ -34,6 +34,13 @@ struct TexLevelParams {
     pad2: u32,
 }
 
+struct Quads4 {
+    q0: vec4<f32>,
+    q1: vec4<f32>,
+    q2: vec4<f32>,
+    q3: vec4<f32>,
+}
+
 @group(0) @binding(1) var<storage, read_write> packed: array<u32>;
 @group(0) @binding(2) var<uniform> params: LevelParams;
 @group(0) @binding(9) var<storage, read> tile_ids: array<u32>;
@@ -145,7 +152,7 @@ fn inverse_transform4x2_ll(tid: u32) {
     store_shared(dy0 + 1u, row, vec2<f32>(e2, o2));
 }
 
-fn inverse_transform8x2_cols_ll_raw(tid: u32) -> array<vec4<f32>, 4> {
+fn inverse_transform8x2_cols_ll_raw(tid: u32) -> Quads4 {
     let row = tid >> 2u;
     let c = tid & 3u;
     let x0 = c * 4u;
@@ -180,14 +187,14 @@ fn inverse_transform8x2_cols_ll_raw(tid: u32) -> array<vec4<f32>, 4> {
     let q1 = vec4<f32>(e2.x, o2.x, e2.y, o2.y);
     let q2 = vec4<f32>(e3.x, o3.x, e3.y, o3.y);
     let q3 = vec4<f32>(e4.x, o4.x, e4.y, o4.y);
-    return array<vec4<f32>, 4>(q0, q1, q2, q3);
+    return Quads4(q0, q1, q2, q3);
 }
 
-fn transpose_quads_4x4(c: u32, raw: array<vec4<f32>, 4>) -> array<vec4<f32>, 4> {
-    var q0 = raw[0];
-    var q1 = raw[1];
-    var q2 = raw[2];
-    var q3 = raw[3];
+fn transpose_quads_4x4(c: u32, raw: Quads4) -> Quads4 {
+    var q0 = raw.q0;
+    var q1 = raw.q1;
+    var q2 = raw.q2;
+    var q3 = raw.q3;
 
     let b0 = (c & 1u) != 0u;
     let b1 = (c & 2u) != 0u;
@@ -214,7 +221,7 @@ fn transpose_quads_4x4(c: u32, raw: array<vec4<f32>, 4>) -> array<vec4<f32>, 4> 
         }
     }
 
-    return array<vec4<f32>, 4>(q0, q1, q2, q3);
+    return Quads4(q0, q1, q2, q3);
 }
 
 fn pack_unorm8_4(v: vec4<f32>) -> u32 {
@@ -271,10 +278,10 @@ fn main_packed(
     let comp = params.comps[0];
     let off0 = comp.image_offset + y0 * comp.image_stride + word_x;
     let off1 = off0 + comp.image_stride;
-    let q0 = quads[0];
-    let q1 = quads[1];
-    let q2 = quads[2];
-    let q3 = quads[3];
+    let q0 = quads.q0;
+    let q1 = quads.q1;
+    let q2 = quads.q2;
+    let q3 = quads.q3;
     packed[off0] = pack_unorm8_4(vec4<f32>(q0.x, q0.y, q1.x, q1.y));
     packed[off0 + 1u] = pack_unorm8_4(vec4<f32>(q2.x, q2.y, q3.x, q3.y));
     packed[off1] = pack_unorm8_4(vec4<f32>(q0.z, q0.w, q1.z, q1.w));
