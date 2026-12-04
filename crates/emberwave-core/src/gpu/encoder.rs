@@ -293,6 +293,7 @@ pub struct Encoder {
     gather_rgb: wgpu::Buffer,
     gather_rgb_grid: (u32, u32, u32),
     rgb_pipelines: RgbPipelines,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     /// Where a picture in RGB in CPU memory goes: made for the first, and
     /// again when the order changes.
     rgb_upload: Option<RgbUpload>,
@@ -526,6 +527,7 @@ impl Encoder {
                 gather_rgb,
                 gather_rgb_grid: gather_rgb_data.grid(layout.chroma()),
                 rgb_pipelines: context.rgb_pipelines(),
+                pipeline_cache: context.pipeline_cache().cloned(),
                 rgb_upload: None,
                 pyramid,
                 costs,
@@ -1097,7 +1099,9 @@ impl Encoder {
             &RGB_FORMATS,
             self.layout.plane_size(Component::Y),
         )?;
-        let stages = self.rgb_pipelines.get(&self.device)?;
+        let stages = self
+            .rgb_pipelines
+            .get(&self.device, self.pipeline_cache.as_ref())?;
         let stage = stages.for_chroma(self.layout.chroma());
         let bind_group = with_error_scope(&self.device, || {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {

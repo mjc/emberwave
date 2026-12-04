@@ -4804,6 +4804,76 @@ pub fn attach_vulkan_cached_uma(context: GpuContext) -> GpuContext {
     }
 }
 
+/// Attaches a `wgpu::PipelineCache` to `context` seeded with `data` when the
+/// device enables `wgpu::Features::PIPELINE_CACHE`.
+#[doc(hidden)]
+pub fn attach_vulkan_pipeline_cache(context: GpuContext, data: Option<&[u8]>) -> GpuContext {
+    if !context
+        .device()
+        .features()
+        .contains(wgpu::Features::PIPELINE_CACHE)
+    {
+        return context;
+    }
+    // SAFETY: `PIPELINE_CACHE` is enabled on `context.device()` (checked above)
+    // and `fallback: true` allows wgpu/driver to ignore stale or corrupt data.
+    let cache = unsafe {
+        context
+            .device()
+            .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("emberwave pipeline cache"),
+                data,
+                fallback: true,
+            })
+    };
+    context.with_pipeline_cache(cache)
+}
+
+/// Reads an optional pipeline cache file at `path` and attaches a
+/// `wgpu::PipelineCache` to `context` when supported.
+#[doc(hidden)]
+pub fn attach_vulkan_pipeline_cache_file(
+    context: GpuContext,
+    path: &std::path::Path,
+) -> GpuContext {
+    let bytes = std::fs::read(path).ok();
+    attach_vulkan_pipeline_cache(context, bytes.as_deref())
+}
+
+/// Saves `context`'s `wgpu::PipelineCache` bytes atomically to `path`.
+/// Returns `Ok(true)` if non-empty bytes were written, or `Ok(false)` when no
+/// pipeline cache is attached or its serialized data is empty.
+#[doc(hidden)]
+pub fn save_vulkan_pipeline_cache_file(
+    context: &GpuContext,
+    path: &std::path::Path,
+) -> std::io::Result<bool> {
+    let Some(bytes) = context
+        .pipeline_cache()
+        .and_then(wgpu::PipelineCache::get_data)
+        .filter(|bytes| !bytes.is_empty())
+    else {
+        return Ok(false);
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+    if let Err(error) = std::fs::write(&tmp_path, &bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(true)
+}
+
 /// The Direct3D 12 side of the `_d3d12` calls: a context on the adapter of
 /// the caller's device, and wgpu's objects made from the caller's shared
 /// handles (decision D63).
@@ -5338,6 +5408,80 @@ pub unsafe extern "C" fn emberwave_context_info(
         };
         // SAFETY: as the caller promises.
         unsafe { write_struct(info, "info", described) }
+    })
+}
+
+/// Loads a Vulkan/driver pipeline cache from `path` onto `context` before
+/// decoders or encoders are created. Missing files and devices without
+/// `PIPELINE_CACHE` support succeed with `EMBERWAVE_STATUS_OK`.
+///
+/// # Safety
+///
+/// `context` is `NULL` or a live context that no other thread is currently
+/// using, and `path` is `NULL` or points to a NUL-terminated UTF-8 file path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emberwave_context_load_pipeline_cache_file(
+    context: *mut EmberwaveContext,
+    path: *const c_char,
+) -> EmberwaveStatus {
+    run(|| {
+        // SAFETY: as the caller promises.
+        let Some(context) = (unsafe { context.as_mut() }) else {
+            return Err(Failure::argument("context is NULL"));
+        };
+        if path.is_null() {
+            return Err(Failure::argument("path is NULL"));
+        }
+        // SAFETY: `path` is non-NULL and NUL-terminated as the caller promises.
+        let path = unsafe { std::ffi::CStr::from_ptr(path) }
+            .to_str()
+            .map_err(|_| Failure::argument("path is not valid UTF-8"))?;
+        if path.is_empty() {
+            return Err(Failure::argument("path is empty"));
+        }
+        context.context =
+            attach_vulkan_pipeline_cache_file(context.context.clone(), std::path::Path::new(path));
+        Ok(())
+    })
+}
+
+/// Atomically saves `context`'s pipeline cache to `path` after pipelines have
+/// been compiled. Does nothing and returns `EMBERWAVE_STATUS_OK` when no
+/// pipeline cache is attached or its serialized data is empty.
+///
+/// # Safety
+///
+/// `context` is `NULL` or a live context, and `path` is `NULL` or points to a
+/// NUL-terminated UTF-8 file path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emberwave_context_save_pipeline_cache_file(
+    context: *const EmberwaveContext,
+    path: *const c_char,
+) -> EmberwaveStatus {
+    run(|| {
+        // SAFETY: as the caller promises.
+        let Some(context) = (unsafe { context.as_ref() }) else {
+            return Err(Failure::argument("context is NULL"));
+        };
+        if path.is_null() {
+            return Err(Failure::argument("path is NULL"));
+        }
+        // SAFETY: `path` is non-NULL and NUL-terminated as the caller promises.
+        let path = unsafe { std::ffi::CStr::from_ptr(path) }
+            .to_str()
+            .map_err(|_| Failure::argument("path is not valid UTF-8"))?;
+        if path.is_empty() {
+            return Err(Failure::argument("path is empty"));
+        }
+        save_vulkan_pipeline_cache_file(&context.context, std::path::Path::new(path)).map_err(
+            |error| {
+                Failure(
+                    EmberwaveStatus::Internal,
+                    format!("failed to save pipeline cache: {error}"),
+                )
+            },
+        )?;
+        Ok(())
     })
 }
 

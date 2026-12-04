@@ -4116,3 +4116,231 @@ fn vulkan_r8_plane_storage_direct_store_matches_reference() {
         device.destroy_device(None);
     }
 }
+
+#[test]
+fn vulkan_pipeline_cache_file_roundtrip_and_fallback() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap();
+    let options = EmberwaveContextOptions {
+        struct_size: std::mem::size_of::<EmberwaveContextOptions>() as u32,
+        backends: EMBERWAVE_BACKEND_VULKAN,
+        flags: 0,
+    };
+    let mut ctx1: *mut EmberwaveContext = ptr::null_mut();
+    // SAFETY: `options` and `ctx1` are valid pointers for this call.
+    let status = unsafe { emberwave_context_create(&options, &mut ctx1) };
+    if status == EmberwaveStatus::NoGpu {
+        return;
+    }
+    assert_eq!(status, EmberwaveStatus::Ok, "create ctx1: {}", last_error());
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "emberwave-pipeline-cache-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let cache_path = temp_dir.join("nested").join("ew-pipeline.cache");
+    let cache_cstr = std::ffi::CString::new(cache_path.to_str().expect("utf8 path")).expect("cstr");
+
+    // Invalid argument checks.
+    assert_eq!(
+        // SAFETY: NULL context is handled as an invalid argument; `cache_cstr` is a valid C string.
+        unsafe { emberwave_context_load_pipeline_cache_file(ptr::null_mut(), cache_cstr.as_ptr()) },
+        EmberwaveStatus::InvalidArgument
+    );
+    assert_eq!(
+        // SAFETY: `ctx1` is a live context; NULL path is handled as an invalid argument.
+        unsafe { emberwave_context_load_pipeline_cache_file(ctx1, ptr::null()) },
+        EmberwaveStatus::InvalidArgument
+    );
+    assert_eq!(
+        // SAFETY: `ctx1` is a live context and `c""` is a valid NUL-terminated string.
+        unsafe { emberwave_context_load_pipeline_cache_file(ctx1, c"".as_ptr()) },
+        EmberwaveStatus::InvalidArgument
+    );
+    assert_eq!(
+        // SAFETY: NULL context is handled as an invalid argument; `cache_cstr` is a valid C string.
+        unsafe { emberwave_context_save_pipeline_cache_file(ptr::null(), cache_cstr.as_ptr()) },
+        EmberwaveStatus::InvalidArgument
+    );
+    assert_eq!(
+        // SAFETY: `ctx1` is a live context; NULL path is handled as an invalid argument.
+        unsafe { emberwave_context_save_pipeline_cache_file(ctx1, ptr::null()) },
+        EmberwaveStatus::InvalidArgument
+    );
+
+    // Missing cache file is a graceful no-op returning OK.
+    assert_eq!(
+        // SAFETY: `ctx1` is a live context and `cache_cstr` is a valid C string.
+        unsafe { emberwave_context_load_pipeline_cache_file(ctx1, cache_cstr.as_ptr()) },
+        EmberwaveStatus::Ok,
+        "load missing cache: {}",
+        last_error()
+    );
+
+    let stream_bytes = testdata("noise_192x136_420.pwv1");
+    let file = Pwv1File::parse(&stream_bytes).expect("parse stream");
+    let frame = file.frames().next().expect("frame").expect("valid frame");
+    let stream = file.header().stream;
+
+    let decode_yuv = |ctx: *const EmberwaveContext| -> Vec<u8> {
+        let mut dec: *mut EmberwaveDecoder = ptr::null_mut();
+        assert_eq!(
+            // SAFETY: `ctx` is a live context and `dec` is writable.
+            unsafe {
+                emberwave_decoder_create(
+                    ctx,
+                    stream.width,
+                    stream.height,
+                    EMBERWAVE_CHROMA_420,
+                    &mut dec,
+                )
+            },
+            EmberwaveStatus::Ok,
+            "decoder create: {}",
+            last_error()
+        );
+        let y_len = (stream.width * stream.height) as usize;
+        let uv_len = ((stream.width / 2) * (stream.height / 2)) as usize;
+        let mut y = vec![0u8; y_len];
+        let mut cb = vec![0u8; uv_len];
+        let mut cr = vec![0u8; uv_len];
+        assert_eq!(
+            // SAFETY: `dec` is a live decoder and `frame` is readable for `frame.len()` bytes.
+            unsafe { emberwave_decoder_push_packet(dec, frame.as_ptr(), frame.len()) },
+            EmberwaveStatus::Ok,
+            "push packet: {}",
+            last_error()
+        );
+        let plane = |buf: &mut [u8], stride: u32| EmberwavePlane {
+            data: buf.as_mut_ptr(),
+            stride: stride as usize,
+            size: buf.len(),
+        };
+        let y_plane = plane(&mut y, stream.width);
+        let cb_plane = plane(&mut cb, stream.width / 2);
+        let cr_plane = plane(&mut cr, stream.width / 2);
+        assert_eq!(
+            // SAFETY: `dec` is a live decoder and the plane buffers remain live for the call.
+            unsafe { emberwave_decoder_decode_yuv(dec, y_plane, cb_plane, cr_plane) },
+            EmberwaveStatus::Ok,
+            "decode yuv: {}",
+            last_error()
+        );
+        // SAFETY: `dec` was created above and is destroyed once.
+        unsafe { emberwave_decoder_destroy(dec) };
+        [y, cb, cr].concat()
+    };
+
+    let pixels1 = decode_yuv(ctx1);
+    assert_eq!(
+        // SAFETY: `ctx1` is a live context and `cache_cstr` is a valid C string.
+        unsafe { emberwave_context_save_pipeline_cache_file(ctx1, cache_cstr.as_ptr()) },
+        EmberwaveStatus::Ok,
+        "save cache: {}",
+        last_error()
+    );
+    // SAFETY: `ctx1` was created above and is destroyed once.
+    unsafe { emberwave_context_destroy(ctx1) };
+
+    // On drivers that support VK_KHR/core pipeline cache serialization, the file is non-empty.
+    let saved_bytes = std::fs::read(&cache_path).expect("saved cache file exists");
+    assert!(
+        !saved_bytes.is_empty(),
+        "saved pipeline cache file must be non-empty"
+    );
+
+    // Reload saved cache on a fresh context and verify clean decode.
+    let mut ctx2: *mut EmberwaveContext = ptr::null_mut();
+    assert_eq!(
+        // SAFETY: `options` and `ctx2` are valid pointers for this call.
+        unsafe { emberwave_context_create(&options, &mut ctx2) },
+        EmberwaveStatus::Ok
+    );
+    assert_eq!(
+        // SAFETY: `ctx2` is a live context and `cache_cstr` is a valid C string.
+        unsafe { emberwave_context_load_pipeline_cache_file(ctx2, cache_cstr.as_ptr()) },
+        EmberwaveStatus::Ok,
+        "reload cache: {}",
+        last_error()
+    );
+    let pixels2 = decode_yuv(ctx2);
+    assert_eq!(pixels1, pixels2, "warm cache decode matches cold decode");
+    // SAFETY: `ctx2` was created above and is destroyed once.
+    unsafe { emberwave_context_destroy(ctx2) };
+
+    // Corrupt cache bytes are ignored cleanly via `fallback: true`.
+    let corrupt_path = temp_dir.join("corrupt.cache");
+    std::fs::write(&corrupt_path, b"not a valid vulkan pipeline cache").expect("write corrupt");
+    let corrupt_cstr =
+        std::ffi::CString::new(corrupt_path.to_str().expect("utf8 path")).expect("cstr");
+    let mut ctx3: *mut EmberwaveContext = ptr::null_mut();
+    assert_eq!(
+        // SAFETY: `options` and `ctx3` are valid pointers for this call.
+        unsafe { emberwave_context_create(&options, &mut ctx3) },
+        EmberwaveStatus::Ok
+    );
+    assert_eq!(
+        // SAFETY: `ctx3` is a live context and `corrupt_cstr` is a valid C string.
+        unsafe { emberwave_context_load_pipeline_cache_file(ctx3, corrupt_cstr.as_ptr()) },
+        EmberwaveStatus::Ok,
+        "load corrupt cache: {}",
+        last_error()
+    );
+    let pixels3 = decode_yuv(ctx3);
+    assert_eq!(pixels1, pixels3, "corrupt cache fallback decode matches");
+    // SAFETY: `ctx3` was created above and is destroyed once.
+    unsafe { emberwave_context_destroy(ctx3) };
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn vulkan_set_concealment_prewarms_pipeline_cache() {
+    use emberwave_core::bitstream::ChromaSubsampling;
+    use emberwave_core::gpu::{Decoder, GpuContext, GpuOptions};
+
+    let _guard = ONE_AT_A_TIME.lock().unwrap();
+    let options = GpuOptions::from_env().unwrap_or_default();
+    let Ok(base) = GpuContext::new(&options) else {
+        let required = std::env::var_os("EMBERWAVE_REQUIRE_GPU").is_some_and(|v| !v.is_empty());
+        assert!(!required, "a GPU is required but none is available");
+        return;
+    };
+    if !base
+        .device()
+        .features()
+        .contains(wgpu::Features::PIPELINE_CACHE)
+    {
+        return;
+    }
+    let context = attach_vulkan_pipeline_cache(base, None);
+    let mut decoder = Decoder::new(&context, 192, 136, ChromaSubsampling::Yuv420).expect("decoder");
+    let before = context
+        .pipeline_cache()
+        .and_then(wgpu::PipelineCache::get_data)
+        .unwrap_or_default();
+    decoder.set_concealment(true);
+    let after = context
+        .pipeline_cache()
+        .and_then(wgpu::PipelineCache::get_data)
+        .unwrap_or_default();
+    // Drivers that serialize pipeline binaries into `VkPipelineCache` grow the
+    // cache beyond its header during `Decoder::new`; software drivers such as
+    // lavapipe return only the fixed-size header (96 bytes).
+    if before.len() > 128 {
+        assert!(
+            after.len() > before.len(),
+            "expected set_concealment(true) to cache conceal.wgsl pipeline (before={}, after={})",
+            before.len(),
+            after.len()
+        );
+    } else {
+        assert!(
+            !after.is_empty() && after.len() >= before.len(),
+            "expected valid pipeline cache data after set_concealment(true) (before={}, after={})",
+            before.len(),
+            after.len()
+        );
+    }
+}

@@ -33,7 +33,11 @@ impl Pipelines {
     /// The decoder's core pipelines. The fallback buffer-pyramid plane-store
     /// stage is built lazily by [`idwt_planes_stage`] only when a decoder runs
     /// without the texture inverse.
-    pub(crate) fn new(device: &wgpu::Device, shader_f16: bool) -> Result<Self, GpuError> {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        shader_f16: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Self, GpuError> {
         let idwt_entries: &[wgpu::BindGroupLayoutEntry] = if shader_f16 {
             &[
                 storage_entry(0, false),
@@ -56,6 +60,7 @@ impl Pipelines {
         with_error_scope(device, || {
             let [dequant, dequant_clear] = create_stages(
                 device,
+                cache,
                 "dequant",
                 shader_sources::DEQUANT,
                 ["main", "clear_blocks"],
@@ -70,9 +75,10 @@ impl Pipelines {
             Self {
                 dequant,
                 dequant_clear,
-                idwt: create_stage(device, "idwt", idwt_source, idwt_entries),
+                idwt: create_stage(device, cache, "idwt", idwt_source, idwt_entries),
                 yuv2rgb: create_stage(
                     device,
+                    cache,
                     "yuv2rgb",
                     shader_sources::YUV2RGB,
                     &[
@@ -89,7 +95,11 @@ impl Pipelines {
 /// The fallback buffer-pyramid inverse transform that stores planes into
 /// `r8unorm` textures on a device that supports it (decision D52). Returns
 /// `None` if building the stage fails so callers can keep copying planes.
-pub(crate) fn idwt_planes_stage(device: &wgpu::Device, shader_f16: bool) -> Option<Stage> {
+pub(crate) fn idwt_planes_stage(
+    device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
+    shader_f16: bool,
+) -> Option<Stage> {
     let plane_entries: &[wgpu::BindGroupLayoutEntry] = if shader_f16 {
         &[
             storage_entry(0, false),
@@ -114,7 +124,7 @@ pub(crate) fn idwt_planes_stage(device: &wgpu::Device, shader_f16: bool) -> Opti
         shader_sources::IDWT_PLANES
     };
     with_error_scope(device, || {
-        create_stage(device, "idwt planes", plane_source, plane_entries)
+        create_stage(device, cache, "idwt planes", plane_source, plane_entries)
     })
     .ok()
 }
@@ -128,9 +138,13 @@ pub(crate) struct QuadStages {
     pub clear: Stage,
 }
 
-pub(crate) fn dequant_quads_stages(device: &wgpu::Device) -> Result<QuadStages, GpuError> {
+pub(crate) fn dequant_quads_stages(
+    device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
+) -> Result<QuadStages, GpuError> {
     dequant_quad_stages(
         device,
+        cache,
         "dequant quads",
         shader_sources::DEQUANT_QUADS,
         false,
@@ -141,6 +155,7 @@ pub(crate) fn dequant_quads_stages(device: &wgpu::Device) -> Result<QuadStages, 
 /// buffers stay in the layout because the shared shader still declares them.
 pub(crate) fn dequant_quads_tex_stages(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     subgroup_quads: bool,
 ) -> Result<QuadStages, GpuError> {
     let source = if subgroup_quads {
@@ -148,11 +163,12 @@ pub(crate) fn dequant_quads_tex_stages(
     } else {
         shader_sources::DEQUANT_QUADS_TEX_PORTABLE
     };
-    dequant_quad_stages(device, "dequant quads tex", source, true)
+    dequant_quad_stages(device, cache, "dequant quads tex", source, true)
 }
 
 fn dequant_quad_stages(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     label: &str,
     source: &str,
     atlas: bool,
@@ -171,8 +187,14 @@ fn dequant_quad_stages(
         entries.push(storage_array_entry(11, wgpu::TextureFormat::Rgba32Float));
     }
     with_error_scope(device, || {
-        let [main, clear] =
-            create_stages(device, label, source, ["main", "clear_blocks"], &entries);
+        let [main, clear] = create_stages(
+            device,
+            cache,
+            label,
+            source,
+            ["main", "clear_blocks"],
+            &entries,
+        );
         QuadStages { main, clear }
     })
 }
@@ -184,6 +206,7 @@ fn dequant_quad_stages(
 /// writes 2×2 quads from storage buffers.
 pub(crate) fn idwt_planes_r16_stage(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     shader_f16: bool,
 ) -> Result<Stage, GpuError> {
     let entries: &[wgpu::BindGroupLayoutEntry] = if shader_f16 {
@@ -213,7 +236,7 @@ pub(crate) fn idwt_planes_r16_stage(
         shader_sources::IDWT_PLANES_R16
     };
     with_error_scope(device, || {
-        create_stage(device, "idwt planes r16", source, entries)
+        create_stage(device, cache, "idwt planes r16", source, entries)
     })
 }
 
@@ -726,6 +749,7 @@ pub(crate) fn texture_store_shader_r16(source: &str) -> String {
 
 pub(crate) fn idwt_texture_stages(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     format: wgpu::TextureFormat,
     shader_f16: bool,
     subgroup_quads: bool,
@@ -794,6 +818,7 @@ pub(crate) fn idwt_texture_stages(
         let plane_module = tex_module.as_ref().unwrap_or(&l1_module);
         let ll_out = create_stage_with_module(
             device,
+            cache,
             &l1_module,
             &format!("idwt texture {label_tag} ll"),
             "main_ll_out",
@@ -808,6 +833,7 @@ pub(crate) fn idwt_texture_stages(
         );
         let plane = create_stage_with_module(
             device,
+            cache,
             plane_module,
             &format!("idwt texture {label_tag} plane"),
             if texture_wg128 {
@@ -839,6 +865,7 @@ pub(crate) fn idwt_texture_stages(
         ];
         let mixed = create_stage_with_module(
             device,
+            cache,
             &l1_module,
             &format!("idwt texture {label_tag}"),
             "main",
@@ -854,6 +881,7 @@ pub(crate) fn idwt_texture_stages(
         ];
         let plane_y = create_stage_with_module(
             device,
+            cache,
             plane_module,
             &format!("idwt texture {label_tag} plane y"),
             if texture_wg128 {
@@ -869,6 +897,7 @@ pub(crate) fn idwt_texture_stages(
         });
         let plane_y_ll = create_stage_with_module(
             device,
+            cache,
             &plane_y_ll_module,
             &format!("idwt texture {label_tag} plane y ll"),
             "main",
@@ -877,6 +906,7 @@ pub(crate) fn idwt_texture_stages(
         let l1_ll_mixed = texture_wg128.then(|| {
             create_stage_with_module(
                 device,
+                cache,
                 &plane_y_ll_module,
                 &format!("idwt texture {label_tag} l1 ll mixed"),
                 "main_l1_mixed_store",
@@ -891,6 +921,7 @@ pub(crate) fn idwt_texture_stages(
                 });
                 let y_lh = create_stage_with_module(
                     device,
+                    cache,
                     &module,
                     &format!("idwt texture {label_tag} plane y lh"),
                     "main",
@@ -898,6 +929,7 @@ pub(crate) fn idwt_texture_stages(
                 );
                 let l1_lh = create_stage_with_module(
                     device,
+                    cache,
                     &module,
                     &format!("idwt texture {label_tag} l1 lh mixed"),
                     "main_l1_mixed_store",
@@ -913,6 +945,7 @@ pub(crate) fn idwt_texture_stages(
         });
         let plane_y_full = create_stage_with_module(
             device,
+            cache,
             &plane_y_full_module,
             &format!("idwt texture {label_tag} plane y full"),
             "main",
@@ -921,6 +954,7 @@ pub(crate) fn idwt_texture_stages(
         let l1_full_mixed = texture_wg128.then(|| {
             create_stage_with_module(
                 device,
+                cache,
                 &plane_y_full_module,
                 &format!("idwt texture {label_tag} l1 full mixed"),
                 "main_l1_mixed_store",
@@ -944,6 +978,7 @@ pub(crate) fn idwt_texture_stages(
 
 pub(crate) fn idwt_packed_texture_stages(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     shader_f16: bool,
     subgroup_quads: bool,
     texture_wg128: bool,
@@ -993,6 +1028,7 @@ pub(crate) fn idwt_packed_texture_stages(
         let plane_module = tex_module.as_ref().unwrap_or(&l1_module);
         let ll_out = create_stage_with_module(
             device,
+            cache,
             &l1_module,
             "idwt packed texture ll",
             "main_ll_out",
@@ -1016,6 +1052,7 @@ pub(crate) fn idwt_packed_texture_stages(
         ];
         let mixed = create_stage_with_module(
             device,
+            cache,
             &l1_module,
             "idwt packed texture",
             "main_packed",
@@ -1031,6 +1068,7 @@ pub(crate) fn idwt_packed_texture_stages(
         ];
         let plane_packed = create_stage_with_module(
             device,
+            cache,
             plane_module,
             "idwt packed texture plane",
             if texture_wg128 {
@@ -1042,6 +1080,7 @@ pub(crate) fn idwt_packed_texture_stages(
         );
         let plane_y = create_stage_with_module(
             device,
+            cache,
             plane_module,
             "idwt packed texture plane y",
             if texture_wg128 {
@@ -1057,6 +1096,7 @@ pub(crate) fn idwt_packed_texture_stages(
         });
         let plane_y_ll = create_stage_with_module(
             device,
+            cache,
             &plane_y_ll_module,
             "idwt packed texture plane y ll",
             "main_packed",
@@ -1065,6 +1105,7 @@ pub(crate) fn idwt_packed_texture_stages(
         let l1_ll_mixed = texture_wg128.then(|| {
             create_stage_with_module(
                 device,
+                cache,
                 &plane_y_ll_module,
                 "idwt packed texture l1 ll mixed",
                 "main_l1_mixed",
@@ -1079,6 +1120,7 @@ pub(crate) fn idwt_packed_texture_stages(
                 });
                 let y_lh = create_stage_with_module(
                     device,
+                    cache,
                     &module,
                     "idwt packed texture plane y lh",
                     "main_packed",
@@ -1086,6 +1128,7 @@ pub(crate) fn idwt_packed_texture_stages(
                 );
                 let l1_lh = create_stage_with_module(
                     device,
+                    cache,
                     &module,
                     "idwt packed texture l1 lh mixed",
                     "main_l1_mixed",
@@ -1101,6 +1144,7 @@ pub(crate) fn idwt_packed_texture_stages(
         });
         let plane_y_full = create_stage_with_module(
             device,
+            cache,
             &plane_y_full_module,
             "idwt packed texture plane y full",
             "main_packed",
@@ -1109,6 +1153,7 @@ pub(crate) fn idwt_packed_texture_stages(
         let l1_full_mixed = texture_wg128.then(|| {
             create_stage_with_module(
                 device,
+                cache,
                 &plane_y_full_module,
                 "idwt packed texture l1 full mixed",
                 "main_l1_mixed",
@@ -1141,6 +1186,7 @@ pub(crate) struct CoarseTextureStages {
 
 pub(crate) fn idwt_texture_coarse_stages(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     shader_f16: bool,
     subgroup_quads: bool,
     texture_wg128: bool,
@@ -1159,6 +1205,7 @@ pub(crate) fn idwt_texture_coarse_stages(
     with_error_scope(device, || CoarseTextureStages {
         f32_out: create_stage(
             device,
+            cache,
             "idwt texture f32",
             &f32_out_source,
             &[
@@ -1172,6 +1219,7 @@ pub(crate) fn idwt_texture_coarse_stages(
         ),
         f16_out: create_stage(
             device,
+            cache,
             "idwt texture f32 to f16",
             &f16_out_source,
             &[
@@ -1189,10 +1237,14 @@ pub(crate) fn idwt_texture_coarse_stages(
 /// The stage of `conceal.wgsl`, the concealment of the blocks a frame drawn
 /// in part lacks. A context compiles it when one of its decoders first
 /// conceals such a frame, as most never do (decision D66).
-pub(crate) fn conceal_stage(device: &wgpu::Device) -> Result<Stage, GpuError> {
+pub(crate) fn conceal_stage(
+    device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
+) -> Result<Stage, GpuError> {
     with_error_scope(device, || {
         create_stage(
             device,
+            cache,
             "conceal",
             shader_sources::CONCEAL,
             &[
@@ -1207,7 +1259,11 @@ pub(crate) fn conceal_stage(device: &wgpu::Device) -> Result<Stage, GpuError> {
 }
 
 /// Concealment stage for the fast quad/atlas dequantisation path.
-pub(crate) fn conceal_quads_stage(device: &wgpu::Device, atlas: bool) -> Result<Stage, GpuError> {
+pub(crate) fn conceal_quads_stage(
+    device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
+    atlas: bool,
+) -> Result<Stage, GpuError> {
     let (label, source) = if atlas {
         ("conceal quads tex", shader_sources::CONCEAL_QUADS_TEX)
     } else {
@@ -1226,7 +1282,9 @@ pub(crate) fn conceal_quads_stage(device: &wgpu::Device, atlas: bool) -> Result<
         entries.push(storage_array_entry(10, wgpu::TextureFormat::Rgba16Float));
         entries.push(storage_array_entry(11, wgpu::TextureFormat::Rgba32Float));
     }
-    with_error_scope(device, || create_stage(device, label, source, &entries))
+    with_error_scope(device, || {
+        create_stage(device, cache, label, source, &entries)
+    })
 }
 
 /// The entry points of `rate.wgsl`, which share one bind group layout.
@@ -1257,10 +1315,14 @@ pub(crate) struct RgbStages {
 }
 
 impl RgbStages {
-    pub(crate) fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Self, GpuError> {
         with_error_scope(device, || {
             let [yuv444, yuv420] = create_stages(
                 device,
+                cache,
                 "gather rgb",
                 shader_sources::GATHER_RGB,
                 ["yuv444", "yuv420"],
@@ -1291,10 +1353,14 @@ pub(crate) struct EncoderPipelines {
 }
 
 impl EncoderPipelines {
-    pub(crate) fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Self, GpuError> {
         with_error_scope(device, || {
             let [analyse, cutoff, ties, choose] = create_stages(
                 device,
+                cache,
                 "rate",
                 shader_sources::RATE,
                 ["analyse", "cutoff", "ties", "choose"],
@@ -1310,6 +1376,7 @@ impl EncoderPipelines {
             );
             let [chunks, totals, add] = create_stages(
                 device,
+                cache,
                 "scan",
                 shader_sources::SCAN,
                 ["scan_chunks", "scan_totals", "add_totals"],
@@ -1322,6 +1389,7 @@ impl EncoderPipelines {
             Self {
                 gather: create_stage(
                     device,
+                    cache,
                     "gather",
                     shader_sources::GATHER,
                     &[
@@ -1335,6 +1403,7 @@ impl EncoderPipelines {
                 ),
                 fdwt: create_stage(
                     device,
+                    cache,
                     "fdwt",
                     shader_sources::FDWT,
                     &[
@@ -1346,6 +1415,7 @@ impl EncoderPipelines {
                 ),
                 equant: create_stage(
                     device,
+                    cache,
                     "equant",
                     shader_sources::EQUANT,
                     &[
@@ -1367,6 +1437,7 @@ impl EncoderPipelines {
                 },
                 pack: create_stage(
                     device,
+                    cache,
                     "pack",
                     shader_sources::PACK,
                     &[
@@ -1489,6 +1560,7 @@ impl DrawPipeline {
     pub(crate) fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Result<Self, GpuError> {
         let fragment = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -1538,7 +1610,7 @@ impl DrawPipeline {
                         targets: &[Some(format.into())],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache,
                 },
             );
             Self {
@@ -1581,6 +1653,7 @@ fn create_render_pipeline(
 /// One entry point of a pre-compiled `module` with its own bind group layout.
 fn create_stage_with_module(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     module: &wgpu::ShaderModule,
     label: &str,
     entry_point: &str,
@@ -1606,7 +1679,7 @@ fn create_stage_with_module(
                 zero_initialize_workgroup_memory: false,
                 ..Default::default()
             },
-            cache: None,
+            cache,
         },
     );
     Stage { pipeline, layout }
@@ -1615,11 +1688,12 @@ fn create_stage_with_module(
 /// The pipeline of a shader whose entry point is `main`.
 fn create_stage(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     label: &str,
     source: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
 ) -> Stage {
-    let [stage] = create_stages(device, label, source, ["main"], entries);
+    let [stage] = create_stages(device, cache, label, source, ["main"], entries);
     stage
 }
 
@@ -1627,6 +1701,7 @@ fn create_stage(
 /// group layout made of `entries`: each uses some of its bindings.
 fn create_stages<const N: usize>(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     label: &str,
     source: &str,
     entry_points: [&str; N],
@@ -1669,7 +1744,7 @@ fn create_stages<const N: usize>(
                     zero_initialize_workgroup_memory: false,
                     ..Default::default()
                 },
-                cache: None,
+                cache,
             },
         );
         Stage {

@@ -237,6 +237,9 @@ pub struct GpuContext {
     /// Whether `FrameAssembler` writes payload words directly into a ready
     /// cached-UMA slot before GPU submission.
     direct_uma_assembly: bool,
+    /// Optional disk-backed Vulkan/driver pipeline cache attached to this
+    /// context and threaded into all pipeline creation calls.
+    pipeline_cache: Option<wgpu::PipelineCache>,
 }
 
 impl GpuContext {
@@ -325,6 +328,8 @@ impl GpuContext {
                 subgroup_info.subgroup_min_size,
                 subgroup_info.subgroup_max_size,
             );
+        let pipeline_cache =
+            !options.strict_webgpu && adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
         let mut required_features = wgpu::Features::empty();
         required_features.set(wgpu::Features::TIMESTAMP_QUERY, timestamps);
         required_features.set(
@@ -335,6 +340,7 @@ impl GpuContext {
         required_features.set(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM, r16_planes);
         required_features.set(wgpu::Features::SHADER_F16, native_f16);
         required_features.set(wgpu::Features::SUBGROUP, subgroup_quads);
+        required_features.set(wgpu::Features::PIPELINE_CACHE, pipeline_cache);
         wgpu::DeviceDescriptor {
             label: Some("emberwave"),
             required_features,
@@ -399,6 +405,19 @@ impl GpuContext {
     #[doc(hidden)]
     pub fn direct_uma_assembly(&self) -> bool {
         self.direct_uma_assembly && self.cached_uma.is_some()
+    }
+
+    /// Attaches a `wgpu::PipelineCache` for pipeline creation on this context.
+    #[doc(hidden)]
+    pub fn with_pipeline_cache(mut self, cache: wgpu::PipelineCache) -> Self {
+        self.pipeline_cache = Some(cache);
+        self
+    }
+
+    /// Returns the attached `wgpu::PipelineCache`, if any.
+    #[doc(hidden)]
+    pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref()
     }
 
     /// Creates a context on a device of `adapter` made with
@@ -473,6 +492,7 @@ impl GpuContext {
             turns: None,
             cached_uma: None,
             direct_uma_assembly: true,
+            pipeline_cache: None,
         }
     }
 
@@ -606,7 +626,7 @@ impl GpuContext {
     /// asked for.
     pub(crate) fn pipelines(&self) -> Result<Arc<Pipelines>, GpuError> {
         cached(&self.pipelines, || {
-            Pipelines::new(&self.device, self.shader_f16)
+            Pipelines::new(&self.device, self.shader_f16, self.pipeline_cache.as_ref())
         })
     }
 
@@ -623,7 +643,8 @@ impl GpuContext {
         if let Some(cached) = slot.as_ref() {
             return cached.clone();
         }
-        let built = idwt_planes_stage(&self.device, self.shader_f16).map(Arc::new);
+        let built = idwt_planes_stage(&self.device, self.pipeline_cache.as_ref(), self.shader_f16)
+            .map(Arc::new);
         *slot = Some(built.clone());
         built
     }
@@ -632,7 +653,7 @@ impl GpuContext {
     /// asked for.
     pub(crate) fn encoder_pipelines(&self) -> Result<Arc<EncoderPipelines>, GpuError> {
         cached(&self.encoder_pipelines, || {
-            EncoderPipelines::new(&self.device)
+            EncoderPipelines::new(&self.device, self.pipeline_cache.as_ref())
         })
     }
 
@@ -673,19 +694,23 @@ impl R16PlanePipeline {
     pub(crate) fn get_buffer(
         &self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         shader_f16: bool,
     ) -> Result<Arc<Stage>, GpuError> {
-        cached(&self.buffer, || idwt_planes_r16_stage(device, shader_f16))
+        cached(&self.buffer, || {
+            idwt_planes_r16_stage(device, cache, shader_f16)
+        })
     }
 
     /// The quad-atlas dequantisation pipelines (`clear_blocks` and `main`).
     pub(crate) fn get_quad_dequant(
         &self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         subgroup_quads: bool,
     ) -> Result<Arc<QuadStages>, GpuError> {
         cached(&self.quad_dequant, || {
-            dequant_quads_tex_stages(device, subgroup_quads)
+            dequant_quads_tex_stages(device, cache, subgroup_quads)
         })
     }
 
@@ -693,14 +718,18 @@ impl R16PlanePipeline {
     pub(crate) fn get_quad_dequant_buffer(
         &self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Result<Arc<QuadStages>, GpuError> {
-        cached(&self.quad_dequant_buffer, || dequant_quads_stages(device))
+        cached(&self.quad_dequant_buffer, || {
+            dequant_quads_stages(device, cache)
+        })
     }
     /// The texture-schedule pipelines storing 8-bit samples directly into
     /// `r8unorm` plane textures.
     pub(crate) fn get_r8_texture(
         &self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         shader_f16: bool,
         subgroup_quads: bool,
         texture_wg128: bool,
@@ -708,6 +737,7 @@ impl R16PlanePipeline {
         cached(&self.r8_texture, || {
             idwt_texture_stages(
                 device,
+                cache,
                 PLANE_FORMAT,
                 shader_f16,
                 subgroup_quads,
@@ -721,6 +751,7 @@ impl R16PlanePipeline {
     pub(crate) fn get_texture(
         &self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         shader_f16: bool,
         subgroup_quads: bool,
         texture_wg128: bool,
@@ -728,6 +759,7 @@ impl R16PlanePipeline {
         cached(&self.texture, || {
             idwt_texture_stages(
                 device,
+                cache,
                 PLANE_FORMAT_R16,
                 shader_f16,
                 subgroup_quads,
@@ -740,24 +772,26 @@ impl R16PlanePipeline {
     pub(crate) fn get_packed_texture(
         &self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         shader_f16: bool,
         subgroup_quads: bool,
         texture_wg128: bool,
     ) -> Result<Arc<PackedTextureStages>, GpuError> {
         cached(&self.packed_texture, || {
-            idwt_packed_texture_stages(device, shader_f16, subgroup_quads, texture_wg128)
+            idwt_packed_texture_stages(device, cache, shader_f16, subgroup_quads, texture_wg128)
         })
     }
 
     pub(crate) fn get_texture_coarse(
         &self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         shader_f16: bool,
         subgroup_quads: bool,
         texture_wg128: bool,
     ) -> Result<Arc<CoarseTextureStages>, GpuError> {
         cached(&self.texture_coarse, || {
-            idwt_texture_coarse_stages(device, shader_f16, subgroup_quads, texture_wg128)
+            idwt_texture_coarse_stages(device, cache, shader_f16, subgroup_quads, texture_wg128)
         })
     }
 }
@@ -805,18 +839,31 @@ pub(crate) struct ConcealPipeline {
 
 impl ConcealPipeline {
     /// The pipeline, compiled on `device`, the context's, if it is not yet.
-    pub(crate) fn get(&self, device: &wgpu::Device) -> Result<Arc<Stage>, GpuError> {
-        cached(&self.pyramid, || conceal_stage(device))
+    pub(crate) fn get(
+        &self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Arc<Stage>, GpuError> {
+        cached(&self.pyramid, || conceal_stage(device, cache))
     }
 
     /// The fast-path concealment pipeline, compiled lazily on first use.
     pub(crate) fn get_quads(
         &self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         atlas: bool,
     ) -> Result<Arc<Stage>, GpuError> {
         let slot = if atlas { &self.quads_tex } else { &self.quads };
-        cached(slot, || conceal_quads_stage(device, atlas))
+        cached(slot, || conceal_quads_stage(device, cache, atlas))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_compiled(&self) -> bool {
+        self.pyramid
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 }
 
@@ -828,8 +875,12 @@ pub(crate) struct RgbPipelines(Arc<Mutex<Option<Arc<RgbStages>>>>);
 impl RgbPipelines {
     /// The pipelines, compiled on `device`, the context's, if they are not
     /// yet.
-    pub(crate) fn get(&self, device: &wgpu::Device) -> Result<Arc<RgbStages>, GpuError> {
-        cached(&self.0, || RgbStages::new(device))
+    pub(crate) fn get(
+        &self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Arc<RgbStages>, GpuError> {
+        cached(&self.0, || RgbStages::new(device, cache))
     }
 }
 
