@@ -230,14 +230,99 @@ fn the_inverse_transform_that_stores_planes_differs_only_in_its_store() {
 }
 
 #[test]
-fn the_subgroup_texture_shader_needs_a_subgroup_shuffle() {
-    // Not in ALL. 64 threads. The horizontal overlap moves with
-    // subgroupShuffle, so the shader needs that capability. Odd frames keep the
-    // portable shader.
-    let source = shader_sources::IDWT_SUBGROUP_TEX;
+fn the_r16_plane_shader_requires_only_16bit_norm_storage_textures() {
+    let module =
+        naga::front::wgsl::parse_str(shader_sources::IDWT_PLANES_R16).unwrap_or_else(|e| {
+            panic!(
+                "idwt planes r16 does not parse:\n{}",
+                e.emit_to_string(shader_sources::IDWT_PLANES_R16)
+            )
+        });
+
+    // Must fail validation without STORAGE_TEXTURE_16BIT_NORM_FORMATS.
+    assert!(
+        Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .is_err(),
+        "r16unorm storage shader unexpectedly validated with empty capabilities"
+    );
+
+    // pack2x16float needs naga's SHADER_FLOAT16_IN_FLOAT32. wgpu maps that to
+    // the downlevel flag SHADER_F16_IN_F32, which Vulkan sets without
+    // Features::SHADER_F16. The 16-bit storage format is still required.
+    let packed = Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+    assert!(
+        Validator::new(ValidationFlags::all(), packed)
+            .validate(&module)
+            .is_err(),
+        "r16unorm storage shader unexpectedly validated without 16-bit storage"
+    );
+    Validator::new(
+        ValidationFlags::all(),
+        Capabilities::STORAGE_TEXTURE_16BIT_NORM_FORMATS | packed,
+    )
+    .validate(&module)
+    .unwrap_or_else(|error| panic!("idwt planes r16 does not validate: {error:?}"));
+
+    let entry_points: Vec<&str> = module
+        .entry_points
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(entry_points, ["main"]);
+    assert_eq!(module.entry_points[0].stage, naga::ShaderStage::Compute);
+    let [x, y, z] = module.entry_points[0].workgroup_size;
+    assert!(x * y * z <= 256, "{x}x{y}x{z}");
+
+    let mut layouter = naga::proc::Layouter::default();
+    layouter.update(module.to_ctx()).expect("layout");
+    let workgroup: Vec<(String, u32)> = module
+        .global_variables
+        .iter()
+        .filter(|(_, variable)| variable.space == naga::AddressSpace::WorkGroup)
+        .map(|(_, variable)| {
+            let name = variable.name.clone().unwrap_or_default();
+            (name, layouter[variable.ty].size)
+        })
+        .collect();
+    // odd_column holds the eight outputs of each odd column (32 rows by 32
+    // columns) until the barrier. horizontal is 10240; together they are
+    // 14336, under the 16 KiB limit. Both are written before they are read.
+    assert_eq!(
+        workgroup,
+        [
+            ("horizontal".to_owned(), 10240),
+            ("odd_column".to_owned(), 4096),
+        ]
+    );
+    let total: u32 = workgroup.iter().map(|(_, size)| size).sum();
+    assert!(total <= 16 * 1024, "{total}");
+
+    let store = naga::StorageAccess::STORE;
+    assert_eq!(
+        storage_textures(&module),
+        ["plane_y", "plane_cb", "plane_cr"].map(|name| (
+            name.to_owned(),
+            naga::StorageFormat::R16Unorm,
+            store
+        ))
+    );
+    let names: Vec<String> = module
+        .global_variables
+        .iter()
+        .filter_map(|(_, variable)| variable.name.clone())
+        .collect();
+    assert!(!names.contains(&"packed".to_owned()), "{names:?}");
+}
+
+#[test]
+fn the_quad_dequant_shader_needs_packed_float16() {
+    // Not in ALL: pack2x16float needs SHADER_FLOAT16_IN_FLOAT32. The workgroup
+    // variables match dequant.wgsl and are written before they are read.
+    let source = shader_sources::DEQUANT_QUADS;
     let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
         panic!(
-            "idwt subgroup tex does not parse:\n{}",
+            "dequant quads does not parse:\n{}",
             e.emit_to_string(source)
         )
     });
@@ -245,11 +330,68 @@ fn the_subgroup_texture_shader_needs_a_subgroup_shuffle() {
         Validator::new(ValidationFlags::all(), Capabilities::empty())
             .validate(&module)
             .is_err(),
+        "quad dequant unexpectedly validated with empty capabilities"
+    );
+    Validator::new(
+        ValidationFlags::all(),
+        Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("dequant quads does not validate: {e:?}"));
+    let found: Vec<&str> = module
+        .entry_points
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(found, ["clear_blocks", "main"]);
+    let mut layouter = naga::proc::Layouter::default();
+    layouter.update(module.to_ctx()).expect("layout");
+    let workgroup: Vec<(String, u32)> = module
+        .global_variables
+        .iter()
+        .filter(|(_, variable)| variable.space == naga::AddressSpace::WorkGroup)
+        .map(|(_, variable)| {
+            let name = variable.name.clone().unwrap_or_default();
+            (name, layouter[variable.ty].size)
+        })
+        .collect();
+    assert_eq!(
+        workgroup,
+        [
+            ("shared_prev_ballot".to_owned(), 4),
+            ("block8_meta".to_owned(), 64),
+            ("block8_plane_start".to_owned(), 64),
+            ("shared_planes_total".to_owned(), 4),
+            ("sb_counts".to_owned(), 512),
+            ("block8_sign_prefix".to_owned(), 64),
+        ]
+    );
+}
+
+#[test]
+fn the_subgroup_r16_shader_needs_a_subgroup_shuffle() {
+    // Not in ALL. 64 threads. The horizontal overlap moves with
+    // subgroupShuffle, so the shader needs that capability. coeff is 1600
+    // floats and horiz is 1280; together they are 11520 bytes. The subgroup
+    // size is a multiple of 4, which includes 32 and 64. Odd frames keep the
+    // buffer shader.
+    let source = shader_sources::texture_store_shader_r16(shader_sources::IDWT_SUBGROUP_TEX_R8);
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
+        panic!(
+            "idwt planes r16 subgroup does not parse:\n{}",
+            e.emit_to_string(&source)
+        )
+    });
+    let stored = Capabilities::STORAGE_TEXTURE_16BIT_NORM_FORMATS;
+    assert!(
+        Validator::new(ValidationFlags::all(), stored)
+            .validate(&module)
+            .is_err(),
         "subgroup shader unexpectedly validated without SUBGROUP"
     );
-    Validator::new(ValidationFlags::all(), Capabilities::SUBGROUP)
+    Validator::new(ValidationFlags::all(), stored | Capabilities::SUBGROUP)
         .validate(&module)
-        .unwrap_or_else(|e| panic!("idwt subgroup tex does not validate: {e:?}"));
+        .unwrap_or_else(|e| panic!("idwt planes r16 subgroup does not validate: {e:?}"));
     let mut layouter = naga::proc::Layouter::default();
     layouter.update(module.to_ctx()).expect("layout");
     let workgroup: Vec<(String, u32)> = module
@@ -269,23 +411,34 @@ fn the_subgroup_texture_shader_needs_a_subgroup_shuffle() {
         .iter()
         .map(|entry| entry.name.as_str())
         .collect();
-    assert_eq!(entry_names, ["main_packed", "main_packed_y"]);
+    assert_eq!(
+        entry_names,
+        ["main_packed", "main_packed_y", "main_plane", "main_plane_y"]
+    );
     for entry in &module.entry_points {
         assert_eq!(entry.workgroup_size, [64, 1, 1]);
     }
     let store = naga::StorageAccess::STORE;
-    assert_eq!(storage_textures(&module), []);
+    assert_eq!(
+        storage_textures(&module),
+        [
+            ("plane_y", naga::StorageFormat::R16Unorm, store),
+            ("plane_cb", naga::StorageFormat::R16Unorm, store),
+            ("plane_cr", naga::StorageFormat::R16Unorm, store),
+        ]
+        .map(|(name, format, access)| (name.to_owned(), format, access))
+    );
 
     let coarse_source = shader_sources::IDWT_SUBGROUP_TEX_F32;
     let coarse = naga::front::wgsl::parse_str(coarse_source).unwrap_or_else(|e| {
         panic!(
-            "idwt subgroup tex f32 does not parse:\n{}",
+            "idwt planes r16 subgroup f32 does not parse:\n{}",
             e.emit_to_string(coarse_source)
         )
     });
     Validator::new(ValidationFlags::all(), Capabilities::SUBGROUP)
         .validate(&coarse)
-        .unwrap_or_else(|e| panic!("idwt subgroup tex f32 does not validate: {e:?}"));
+        .unwrap_or_else(|e| panic!("idwt planes r16 subgroup f32 does not validate: {e:?}"));
     let mut coarse_layouter = naga::proc::Layouter::default();
     coarse_layouter.update(coarse.to_ctx()).expect("layout");
     let coarse_wg: Vec<(String, u32)> = coarse
@@ -311,37 +464,44 @@ fn the_subgroup_texture_shader_needs_a_subgroup_shuffle() {
     );
     let coarse_f16 = naga::front::wgsl::parse_str(&coarse_f16_source).unwrap_or_else(|e| {
         panic!(
-            "idwt subgroup tex f32->f16 does not parse:\n{}",
+            "idwt planes r16 subgroup f32->f16 does not parse:\n{}",
             e.emit_to_string(&coarse_f16_source)
         )
     });
     Validator::new(ValidationFlags::all(), Capabilities::SUBGROUP)
         .validate(&coarse_f16)
-        .unwrap_or_else(|e| panic!("idwt subgroup tex f32->f16 does not validate: {e:?}"));
+        .unwrap_or_else(|e| panic!("idwt planes r16 subgroup f32->f16 does not validate: {e:?}"));
     assert_eq!(
         storage_textures(&coarse_f16),
         [("ll_out".to_owned(), naga::StorageFormat::Rgba16Float, store)]
     );
 
-    for (name, source, expected_wg_bytes) in [
-        ("idwt_plane_y_ll", shader_sources::IDWT_PLANE_Y_LL, 1680u32),
+    for (name, base, expected_wg_bytes, expected_textures) in [
+        (
+            "idwt_plane_y_ll",
+            shader_sources::IDWT_PLANE_Y_LL_R8,
+            1680u32,
+            vec![("plane_y".to_owned(), naga::StorageFormat::R16Unorm, store)],
+        ),
         (
             "idwt_plane_y_full",
-            shader_sources::IDWT_PLANE_Y_FULL,
+            shader_sources::IDWT_PLANE_Y_FULL_R8,
             3280u32,
+            vec![("plane_y".to_owned(), naga::StorageFormat::R16Unorm, store)],
         ),
     ] {
-        let m = naga::front::wgsl::parse_str(source)
-            .unwrap_or_else(|e| panic!("{name} does not parse:\n{}", e.emit_to_string(source)));
+        let source = shader_sources::texture_store_shader_r16(base);
+        let m = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{name} does not parse:\n{}", e.emit_to_string(&source)));
         assert!(
-            Validator::new(ValidationFlags::all(), Capabilities::SUBGROUP)
+            Validator::new(ValidationFlags::all(), stored | Capabilities::SUBGROUP)
                 .validate(&m)
                 .is_err(),
             "{name} unexpectedly validated without SHADER_FLOAT16_IN_FLOAT32"
         );
         Validator::new(
             ValidationFlags::all(),
-            Capabilities::SUBGROUP | Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            stored | Capabilities::SUBGROUP | Capabilities::SHADER_FLOAT16_IN_FLOAT32,
         )
         .validate(&m)
         .unwrap_or_else(|e| panic!("{name} does not validate: {e:?}"));
@@ -368,35 +528,36 @@ fn the_subgroup_texture_shader_needs_a_subgroup_shuffle() {
             .iter()
             .map(|entry| entry.name.as_str())
             .collect();
-        assert_eq!(entry_names, ["main_packed"], "{name}");
+        assert_eq!(entry_names, ["main_packed", "main"], "{name}");
         for entry in &m.entry_points {
             assert_eq!(entry.workgroup_size, [64, 1, 1], "{name}");
         }
-        assert_eq!(storage_textures(&m), [], "{name}");
+        assert_eq!(storage_textures(&m), expected_textures, "{name}");
     }
 }
 
 #[test]
-fn the_subgroup_texture_l1_shader_packs_workgroup_memory_as_fp16() {
-    let source = shader_sources::IDWT_SUBGROUP_TEX_L1;
-    let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
+fn the_subgroup_r16_l1_shader_packs_workgroup_memory_as_fp16() {
+    let source = shader_sources::texture_store_shader_r16(shader_sources::IDWT_SUBGROUP_TEX_L1_R8);
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
         panic!(
-            "idwt subgroup tex l1 does not parse:\n{}",
-            e.emit_to_string(source)
+            "idwt planes r16 subgroup l1 does not parse:\n{}",
+            e.emit_to_string(&source)
         )
     });
+    let stored = Capabilities::STORAGE_TEXTURE_16BIT_NORM_FORMATS;
     assert!(
-        Validator::new(ValidationFlags::all(), Capabilities::SUBGROUP)
+        Validator::new(ValidationFlags::all(), stored | Capabilities::SUBGROUP)
             .validate(&module)
             .is_err(),
         "L1 subgroup shader unexpectedly validated without SHADER_FLOAT16_IN_FLOAT32"
     );
     Validator::new(
         ValidationFlags::all(),
-        Capabilities::SUBGROUP | Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        stored | Capabilities::SUBGROUP | Capabilities::SHADER_FLOAT16_IN_FLOAT32,
     )
     .validate(&module)
-    .unwrap_or_else(|e| panic!("idwt subgroup tex l1 does not validate: {e:?}"));
+    .unwrap_or_else(|e| panic!("idwt planes r16 subgroup l1 does not validate: {e:?}"));
 
     let mut layouter = naga::proc::Layouter::default();
     layouter.update(module.to_ctx()).expect("layout");
@@ -415,14 +576,20 @@ fn the_subgroup_texture_l1_shader_packs_workgroup_memory_as_fp16() {
         .iter()
         .map(|entry| entry.name.as_str())
         .collect();
-    assert_eq!(entry_points, ["main_packed", "main_ll_out"]);
+    assert_eq!(entry_points, ["main_packed", "main_ll_out", "main"]);
     for entry in &module.entry_points {
         assert_eq!(entry.workgroup_size, [64, 1, 1]);
     }
     let store = naga::StorageAccess::STORE;
     assert_eq!(
         storage_textures(&module),
-        [("ll_out".to_owned(), naga::StorageFormat::Rgba16Float, store)]
+        [
+            ("ll_out", naga::StorageFormat::Rgba16Float, store),
+            ("plane_y", naga::StorageFormat::R16Unorm, store),
+            ("plane_cb", naga::StorageFormat::R16Unorm, store),
+            ("plane_cr", naga::StorageFormat::R16Unorm, store),
+        ]
+        .map(|(name, format, access)| (name.to_owned(), format, access))
     );
 }
 
@@ -505,6 +672,12 @@ fn the_f16_inverse_transform_shaders_validate_with_float16_capabilities() {
             Capabilities::SHADER_FLOAT16,
             vec![("horizontal", 5120u32)],
         ),
+        (
+            "idwt_planes_r16_f16",
+            shader_sources::IDWT_PLANES_R16_F16,
+            Capabilities::SHADER_FLOAT16 | Capabilities::STORAGE_TEXTURE_16BIT_NORM_FORMATS,
+            vec![("horizontal", 5120u32)],
+        ),
     ] {
         let module = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|e| panic!("{name} does not parse:\n{}", e.emit_to_string(source)));
@@ -541,34 +714,41 @@ fn the_f16_inverse_transform_shaders_validate_with_float16_capabilities() {
 
 #[test]
 fn the_native_f16_texture_shaders_validate_with_float16_capabilities() {
+    let stored = Capabilities::STORAGE_TEXTURE_16BIT_NORM_FORMATS;
     let store = naga::StorageAccess::STORE;
-    for (name, raw_source, count, expected_wg_bytes, expected_entries, expected_textures) in [
+    for (name, base, count, expected_wg_bytes, expected_entries, expected_textures) in [
         (
             "idwt_subgroup_tex_l1_native_f16",
-            shader_sources::IDWT_SUBGROUP_TEX_L1,
+            shader_sources::IDWT_SUBGROUP_TEX_L1_R8,
             820usize,
             3280u32,
-            vec!["main_packed", "main_ll_out"],
-            vec![("ll_out", naga::StorageFormat::Rgba16Float, store)],
+            vec!["main_packed", "main_ll_out", "main"],
+            vec![
+                ("ll_out", naga::StorageFormat::Rgba16Float, store),
+                ("plane_y", naga::StorageFormat::R16Unorm, store),
+                ("plane_cb", naga::StorageFormat::R16Unorm, store),
+                ("plane_cr", naga::StorageFormat::R16Unorm, store),
+            ],
         ),
         (
             "idwt_plane_y_full_native_f16",
-            shader_sources::IDWT_PLANE_Y_FULL,
+            shader_sources::IDWT_PLANE_Y_FULL_R8,
             820usize,
             3280u32,
-            vec!["main_packed"],
-            vec![],
+            vec!["main_packed", "main"],
+            vec![("plane_y", naga::StorageFormat::R16Unorm, store)],
         ),
         (
             "idwt_plane_y_ll_native_f16",
-            shader_sources::IDWT_PLANE_Y_LL,
+            shader_sources::IDWT_PLANE_Y_LL_R8,
             420usize,
             1680u32,
-            vec!["main_packed"],
-            vec![],
+            vec!["main_packed", "main"],
+            vec![("plane_y", naga::StorageFormat::R16Unorm, store)],
         ),
     ] {
-        let source = shader_sources::texture_shader_with_native_f16(raw_source, count);
+        let r16_source = shader_sources::texture_store_shader_r16(base);
+        let source = shader_sources::texture_shader_with_native_f16(&r16_source, count);
         assert!(source.starts_with("enable f16;\n"), "{name}");
         assert!(
             source.contains(&format!("array<vec2<f16>, {count}>")),
@@ -586,14 +766,14 @@ fn the_native_f16_texture_shaders_validate_with_float16_capabilities() {
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{name} does not parse:\n{}", e.emit_to_string(&source)));
         assert!(
-            Validator::new(ValidationFlags::all(), Capabilities::SUBGROUP)
+            Validator::new(ValidationFlags::all(), stored | Capabilities::SUBGROUP)
                 .validate(&module)
                 .is_err(),
             "{name} unexpectedly validated without SHADER_FLOAT16"
         );
         Validator::new(
             ValidationFlags::all(),
-            Capabilities::SUBGROUP | Capabilities::SHADER_FLOAT16,
+            stored | Capabilities::SUBGROUP | Capabilities::SHADER_FLOAT16,
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name} does not validate: {e:?}"));
@@ -630,42 +810,43 @@ fn the_native_f16_texture_shaders_validate_with_float16_capabilities() {
 }
 
 #[test]
-fn the_quad_conceal_shader_validates() {
-    let source = shader_sources::CONCEAL_QUADS_TEX;
-    let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
-        panic!(
-            "conceal_quads_tex does not parse:\n{}",
-            e.emit_to_string(source)
+fn the_quad_conceal_shaders_validate() {
+    for (name, source, expected_textures) in [
+        ("conceal_quads", shader_sources::CONCEAL_QUADS, vec![]),
+        (
+            "conceal_quads_tex",
+            shader_sources::CONCEAL_QUADS_TEX,
+            vec![
+                (
+                    "coded_f16".to_owned(),
+                    naga::StorageFormat::Rgba16Float,
+                    naga::StorageAccess::STORE,
+                ),
+                (
+                    "coded_f32".to_owned(),
+                    naga::StorageFormat::Rgba32Float,
+                    naga::StorageAccess::STORE,
+                ),
+            ],
+        ),
+    ] {
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("{name} does not parse:\n{}", e.emit_to_string(source)));
+        Validator::new(
+            ValidationFlags::all(),
+            Capabilities::SHADER_FLOAT16_IN_FLOAT32,
         )
-    });
-    Validator::new(
-        ValidationFlags::all(),
-        Capabilities::SHADER_FLOAT16_IN_FLOAT32,
-    )
-    .validate(&module)
-    .unwrap_or_else(|e| panic!("conceal_quads_tex does not validate: {e:?}"));
-    let entry_points: Vec<&str> = module
-        .entry_points
-        .iter()
-        .map(|entry| entry.name.as_str())
-        .collect();
-    assert_eq!(entry_points, ["main"]);
-    assert_eq!(module.entry_points[0].workgroup_size, [128, 1, 1]);
-    assert_eq!(
-        storage_textures(&module),
-        vec![
-            (
-                "coded_f16".to_owned(),
-                naga::StorageFormat::Rgba16Float,
-                naga::StorageAccess::STORE,
-            ),
-            (
-                "coded_f32".to_owned(),
-                naga::StorageFormat::Rgba32Float,
-                naga::StorageAccess::STORE,
-            ),
-        ]
-    );
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name} does not validate: {e:?}"));
+        let entry_points: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(entry_points, ["main"], "{name}");
+        assert_eq!(module.entry_points[0].workgroup_size, [128, 1, 1], "{name}");
+        assert_eq!(storage_textures(&module), expected_textures, "{name}");
+    }
 }
 
 #[test]

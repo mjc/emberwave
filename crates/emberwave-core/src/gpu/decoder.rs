@@ -21,7 +21,7 @@ use crate::bitstream::{
 use crate::color::ColorParams;
 
 use super::context::{
-    AfterSubmit, ConcealPipeline, GpuContext, QueueTurns, SubmissionHooks, TextureIdwtPipelines,
+    AfterSubmit, ConcealPipeline, GpuContext, QueueTurns, R16PlanePipeline, SubmissionHooks,
     UncapturedError, notice_loss, submit, take_turn,
 };
 use super::cull::{self, PyramidCull, TileRegion};
@@ -175,6 +175,7 @@ struct QuadResources {
     quads_f32: wgpu::Buffer,
     dirty_ballots: wgpu::Buffer,
     dequant_params: wgpu::Buffer,
+    quad_params: Vec<wgpu::Buffer>,
 }
 
 /// Split-precision coefficient atlases and lowpass images for the texture
@@ -225,17 +226,19 @@ enum FastTargetKind {
     None,
     Packed,
     PlaneR8,
+    R16Planes,
 }
 
 const MAX_CACHED_PLANES: usize = 48;
 
-/// Buffers for the subgroup texture inverse transform that dispatches two
-/// workgroups per changed tile pair into `self.packed`. Even levels below the
-/// coarsest are stored in split-precision texture atlases; the pyramid stays
-/// scalar for the portable path and for `Read::Yuv`.
+/// Buffers for the r16 inverse transform that dispatches one workgroup per
+/// changed tile. Even levels below the coarsest are 2×2 quads; the pyramid
+/// stays scalar for the portable path and for the coarsest level.
 struct FastTiles {
     quads_f16: wgpu::Buffer,
     quads_f32: wgpu::Buffer,
+    /// One uniform per level, coarse to fine, the same order as `idwt_stages`.
+    quad_params: Vec<wgpu::Buffer>,
     dequant_params: wgpu::Buffer,
     tile_ids: wgpu::Buffer,
     regions: Vec<TileRegion>,
@@ -271,6 +274,8 @@ struct FastTiles {
     slot_full_mask: u8,
     /// `UmaSlot::storage_generation` recorded when each slot bit was marked full.
     slot_generations: [u64; super::resources::MAX_UPLOAD_RING_SLOTS],
+    dummy_views: Option<[wgpu::TextureView; 3]>,
+    _dummy_textures: Option<[wgpu::Texture; 3]>,
     /// Coefficient textures. Present when this decoder runs the subgroup schedule.
     texture: Option<BandImages>,
     cull: PyramidCull,
@@ -367,8 +372,8 @@ enum PlaneFill {
         /// Level-2 (`decomposition == 2`) pipeline keeping lifting in f32
         /// while storing `rgba16float` lowpass quads into `lowpass_f16_l2`.
         coarse_f16_pipeline: Option<wgpu::ComputePipeline>,
-        /// Level-1 mixed pipeline for YUV420 (writes Y lowpass and packed 8-bit
-        /// chroma planes in one pass).
+        /// Level-1 mixed `main` pipeline for YUV420 (writes Y lowpass and
+        /// chroma `r16unorm` planes in one pass).
         mixed_pipeline: Option<wgpu::ComputePipeline>,
         /// Level-1 interior pure-LL mixed pipeline for 128-wide non-subgroup GPUs
         /// (2,080 B workgroup memory, 2 barriers, no coded atlas reads).
@@ -642,7 +647,9 @@ pub struct Decoder {
     /// Fallback buffer-pyramid `r8unorm` plane-store stage, built only when
     /// `texture_idwt` is off.
     idwt_planes: Option<Arc<Stage>>,
-    texture_idwt_pipelines: TextureIdwtPipelines,
+    r16_planes: bool,
+    r16_plane_pipeline: R16PlanePipeline,
+    shader_f16: bool,
     native_f16: bool,
     subgroup_quads: bool,
     texture_wg128: bool,
@@ -668,7 +675,8 @@ pub struct Decoder {
     conceal_written: bool,
 
     idwt_stages: Vec<IdwtStage>,
-    /// Present when this decoder runs the subgroup texture inverse transform.
+    /// Present when this device stores `r16unorm` planes and does not run the
+    /// `f16` inverse transform. Those decodes use [`FastTiles`].
     fast: Option<FastTiles>,
 
     color: Option<ColorResources>,
@@ -742,10 +750,18 @@ pub const TEXTURE_FORMATS: [wgpu::TextureFormat; 2] = [
     wgpu::TextureFormat::Bgra8Unorm,
 ];
 
-/// The format of the textures the decoder puts the planes into: one unsigned
-/// normalised 8-bit channel, which holds the 8-bit samples of the stream
-/// exactly (decision D41).
+/// The format of the 8-bit textures the decoder puts the planes into: one
+/// unsigned normalised 8-bit channel, which holds the 8-bit samples of the
+/// stream exactly (decision D41).
 pub const PLANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
+/// The format of the 16-bit normalised textures the decoder writes 10-bit
+/// precision planes into (`r16unorm`).
+pub const PLANE_FORMAT_R16: wgpu::TextureFormat = wgpu::TextureFormat::R16Unorm;
+
+/// The plane texture formats supported by [`Decoder::create_plane_texture_with_format`]
+/// and the `*_to_plane_textures` methods.
+pub const PLANE_FORMATS: [wgpu::TextureFormat; 2] = [PLANE_FORMAT, PLANE_FORMAT_R16];
 
 impl Decoder {
     /// Creates a decoder for pictures of `width` x `height` luma pixels.
@@ -783,13 +799,14 @@ impl Decoder {
             )?;
         }
         check_size(&device, "the packed planes", buffers.packed_words * 4)?;
+        let r16_planes = context.supports_plane_format(PLANE_FORMAT_R16);
         let atlas = if !shader_f16 {
             band_atlas(&layout, device.limits().max_texture_dimension_2d)
         } else {
             None
         };
         let texture_idwt = atlas.is_some();
-        let fast_tiles = texture_idwt;
+        let fast_tiles = texture_idwt || (r16_planes && !shader_f16);
         let tile_plan = fast_tiles.then(|| {
             super::cull::plan_tiles_with_wg128(
                 &layout,
@@ -817,13 +834,17 @@ impl Decoder {
         // during a turn and submitted at once, so that a decoder not yet
         // used holds none of its command buffers (decision D60).
         let turn = take_turn(context.turns.as_deref(), &device, &queue);
-        let texture_idwt_pipelines = context.texture_idwt_pipelines();
-        let quad_dequant = fast_tiles
-            .then(|| texture_idwt_pipelines.get_quad_dequant(&device, subgroup_quads))
-            .transpose()?;
+        let r16_plane_pipeline = context.r16_plane_pipeline();
+        let quad_dequant = if texture_idwt {
+            Some(r16_plane_pipeline.get_quad_dequant(&device, subgroup_quads)?)
+        } else if fast_tiles {
+            Some(r16_plane_pipeline.get_quad_dequant_buffer(&device)?)
+        } else {
+            None
+        };
         let (idwt_planes, stores_planes) = if texture_idwt {
             let stores = if context.stores_planes() {
-                let _ = texture_idwt_pipelines.get_r8_texture(
+                let _ = r16_plane_pipeline.get_r8_texture(
                     &device,
                     native_f16,
                     subgroup_quads,
@@ -831,7 +852,7 @@ impl Decoder {
                 )?;
                 true
             } else {
-                let _ = texture_idwt_pipelines.get_packed_texture(
+                let _ = r16_plane_pipeline.get_packed_texture(
                     &device,
                     native_f16,
                     subgroup_quads,
@@ -839,7 +860,7 @@ impl Decoder {
                 )?;
                 false
             };
-            let _ = texture_idwt_pipelines.get_texture_coarse(
+            let _ = r16_plane_pipeline.get_texture_coarse(
                 &device,
                 native_f16,
                 subgroup_quads,
@@ -851,6 +872,18 @@ impl Decoder {
             let stores = stage.is_some();
             (stage, stores)
         };
+        if r16_planes {
+            if texture_idwt {
+                let _ = r16_plane_pipeline.get_texture(
+                    &device,
+                    native_f16,
+                    subgroup_quads,
+                    texture_wg128,
+                )?;
+            } else {
+                let _ = r16_plane_pipeline.get_buffer(&device, shader_f16)?;
+            }
+        }
         let tile_capacity_bytes = tile_plan
             .as_ref()
             .map_or(0, |plan| plan.words.len() as u64 * 4);
@@ -923,6 +956,13 @@ impl Decoder {
                 };
                 let dequant_params =
                     uniform_buffer(&device, &queue, "quad dequant params", &quad_table);
+                let quad_params = (0..DECOMPOSITION_LEVELS)
+                    .rev()
+                    .map(|level| {
+                        let level = TransformLevel::for_quads(&layout, &buffers, level);
+                        uniform_buffer(&device, &queue, "quad idwt params", &level.params)
+                    })
+                    .collect();
                 let dirty_ballots = storage(
                     "quad dirty ballots",
                     u64::from(block_count) * 4,
@@ -933,6 +973,7 @@ impl Decoder {
                     quads_f32,
                     dirty_ballots,
                     dequant_params,
+                    quad_params,
                 }
             });
             let band_images = atlas
@@ -1009,7 +1050,7 @@ impl Decoder {
                 .then(|| StageQueries::new(&device, &queue, TIMED_STAGES));
 
             let fast = tile_plan.map(|mut plan| {
-                let quads = quad_resources.expect("fast texture quad buffers");
+                let quads = quad_resources.expect("fast r16 quad buffers");
                 let mut full_counts = [0u32; DECOMPOSITION_LEVELS];
                 for (index, count) in plan.counts.iter().copied().enumerate() {
                     full_counts[index] = count;
@@ -1047,12 +1088,36 @@ impl Decoder {
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 );
                 queue.write_buffer(&tile_ids, 0, bytemuck::cast_slice(&plan.words));
+                let dummy_textures = r16_planes.then(|| {
+                    [0, 1, 2].map(|_| {
+                        device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("idwt dummy plane"),
+                            size: wgpu::Extent3d {
+                                width: 1,
+                                height: 1,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: PLANE_FORMAT_R16,
+                            usage: wgpu::TextureUsages::STORAGE_BINDING,
+                            view_formats: &[],
+                        })
+                    })
+                });
+                let dummy_views = dummy_textures.as_ref().map(|textures| {
+                    textures
+                        .each_ref()
+                        .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
+                });
                 let tile_capacity_words = plan.words.len();
                 let scratch_words = plan.words;
                 let quad_dirty_mask = vec![0u64; (block_count as usize).div_ceil(64)];
                 FastTiles {
                     quads_f16: quads.quads_f16,
                     quads_f32: quads.quads_f32,
+                    quad_params: quads.quad_params,
                     dequant_params: quads.dequant_params,
                     tile_ids,
                     regions: plan.regions,
@@ -1085,6 +1150,8 @@ impl Decoder {
                     gpu_full: true,
                     slot_full_mask: 0,
                     slot_generations: [0; super::resources::MAX_UPLOAD_RING_SLOTS],
+                    dummy_views,
+                    _dummy_textures: dummy_textures,
                     texture: band_images,
                     cull: PyramidCull::default(),
                     cached_planes: Vec::new(),
@@ -1125,7 +1192,9 @@ impl Decoder {
                 readback: None,
                 pipelines: Arc::clone(&pipelines),
                 idwt_planes,
-                texture_idwt_pipelines,
+                r16_planes,
+                r16_plane_pipeline,
+                shader_f16,
                 native_f16,
                 subgroup_quads,
                 texture_wg128,
@@ -1389,10 +1458,21 @@ impl Decoder {
     /// colours itself (decision D41).
     ///
     /// `targets` are views of three different 2D textures of the planes'
-    /// sizes ([`FrameLayout::plane_size`]), of one mip level and one layer, in
-    /// [`PLANE_FORMAT`] and with the `COPY_DST` usage, such as those of
-    /// [`create_plane_texture`](Self::create_plane_texture). An unsuitable
-    /// texture fails with [`GpuError::Texture`], before the frame is used.
+    /// sizes ([`FrameLayout::plane_size`]), of one mip level and one layer, all
+    /// in the same format from [`PLANE_FORMATS`].
+    ///
+    /// For [`PLANE_FORMAT`], each texture needs the `COPY_DST` usage, such as
+    /// those of [`create_plane_texture`](Self::create_plane_texture); where the
+    /// decoder [stores the planes](Self::stores_planes) and all three textures
+    /// have `STORAGE_BINDING`, the inverse transform stores directly into the
+    /// views, and otherwise copies the planes in.
+    ///
+    /// For [`PLANE_FORMAT_R16`], the device must support
+    /// [`PLANE_FORMAT_R16`](Self::supports_plane_format) and every texture and
+    /// view must allow `STORAGE_BINDING` (`COPY_DST` is not required).
+    /// Unsuitable textures fail with [`GpuError::Texture`] and unsupported
+    /// `PLANE_FORMAT_R16` devices fail with [`GpuError::Unsupported`], before
+    /// the frame is used.
     pub fn record_to_plane_textures(
         &mut self,
         frame: &[u8],
@@ -1466,11 +1546,58 @@ impl Decoder {
     /// [stores the planes](Self::stores_planes) for storing into as well
     /// (`STORAGE_BINDING`).
     pub fn create_plane_texture(&self, component: Component) -> Result<wgpu::Texture, GpuError> {
+        self.create_plane_texture_with_format(component, PLANE_FORMAT)
+    }
+
+    /// A texture that [`record_to_plane_textures`](Self::record_to_plane_textures),
+    /// [`decode_assembled_to_plane_textures`](Self::decode_assembled_to_plane_textures)
+    /// and [`submit_assembled_to_plane_textures`](Self::submit_assembled_to_plane_textures)
+    /// can put the plane of `component` into, in `format` (one of
+    /// [`PLANE_FORMATS`]).
+    ///
+    /// For [`PLANE_FORMAT_R16`], requires
+    /// [`supports_plane_format`](Self::supports_plane_format) and creates the
+    /// texture with `STORAGE_BINDING`, `TEXTURE_BINDING` and `COPY_SRC`.
+    pub fn create_plane_texture_with_format(
+        &self,
+        component: Component,
+        format: wgpu::TextureFormat,
+    ) -> Result<wgpu::Texture, GpuError> {
         self.check_device()?;
         let size = self.layout().plane_size(component);
-        let mut usage = wgpu::TextureUsages::COPY_DST;
-        usage.set(wgpu::TextureUsages::STORAGE_BINDING, self.stores_planes());
-        self.new_texture("decoded plane", size, PLANE_FORMAT, usage)
+        if format == PLANE_FORMAT {
+            let mut usage = wgpu::TextureUsages::COPY_DST;
+            usage.set(wgpu::TextureUsages::STORAGE_BINDING, self.stores_planes());
+            self.new_texture("decoded plane", size, PLANE_FORMAT, usage)
+        } else if format == PLANE_FORMAT_R16 {
+            if !self.r16_planes {
+                return Err(GpuError::Unsupported(
+                    "16-bit normalised plane textures require the TEXTURE_FORMAT_16BIT_NORM GPU feature, which this device does not support".to_owned(),
+                ));
+            }
+            self.new_texture(
+                "decoded plane r16",
+                size,
+                PLANE_FORMAT_R16,
+                wgpu::TextureUsages::STORAGE_BINDING,
+            )
+        } else {
+            Err(GpuError::Texture(format!(
+                "{format:?} is not one of {PLANE_FORMATS:?}"
+            )))
+        }
+    }
+
+    /// Whether this decoder's device supports writing decoded planes into
+    /// textures of `format`.
+    pub fn supports_plane_format(&self, format: wgpu::TextureFormat) -> bool {
+        if format == PLANE_FORMAT {
+            true
+        } else if format == PLANE_FORMAT_R16 {
+            self.r16_planes
+        } else {
+            false
+        }
     }
 
     /// Whether decodes into plane textures store the planes straight into
@@ -1703,7 +1830,8 @@ impl Decoder {
                     .as_ref()
                     .is_none_or(|conceal| conceal.quad_pipeline.is_none())
             {
-                self.conceal_pipeline.get_quads_tex(&self.device)?;
+                self.conceal_pipeline
+                    .get_quads(&self.device, self.texture_idwt)?;
             }
         }
         Ok(())
@@ -1762,7 +1890,9 @@ impl Decoder {
                 .as_ref()
                 .is_some_and(|c| c.quad_pipeline.is_none());
             if needs_quad {
-                let stage = self.conceal_pipeline.get_quads_tex(&self.device)?;
+                let stage = self
+                    .conceal_pipeline
+                    .get_quads(&self.device, self.texture_idwt)?;
                 if let Some(resources) = &mut self.conceal {
                     resources.quad_pipeline = Some(stage.pipeline.clone());
                     resources.quad_layout = Some(stage.layout.clone());
@@ -1830,7 +1960,10 @@ impl Decoder {
     fn make_conceal(&self) -> Result<ConcealResources, GpuError> {
         let stage = self.conceal_pipeline.get(&self.device)?;
         let quad_stage = if self.fast.is_some() {
-            Some(self.conceal_pipeline.get_quads_tex(&self.device)?)
+            Some(
+                self.conceal_pipeline
+                    .get_quads(&self.device, self.texture_idwt)?,
+            )
         } else {
             None
         };
@@ -2253,9 +2386,11 @@ impl Decoder {
     }
 
     /// How the planes get into `targets`: stored by the inverse transform
-    /// where this decoder can store them and every texture and view allows
-    /// `STORAGE_BINDING`, and copied otherwise (decisions D41, D52).
-    #[cfg(test)]
+    /// directly for [`PLANE_FORMAT_R16`] (requiring `STORAGE_BINDING` on every
+    /// texture and view), or for [`PLANE_FORMAT`] stored where this decoder
+    /// can store them and every texture and view allows `STORAGE_BINDING` and
+    /// copied otherwise (decisions D41, D52).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn plane_fill(&self, targets: [&wgpu::TextureView; 3]) -> Result<PlaneFill, GpuError> {
         self.plane_fill_with_tiles(targets, TileBindingKey::SharedTileIds)
     }
@@ -2265,6 +2400,77 @@ impl Decoder {
         targets: [&wgpu::TextureView; 3],
         tile_source: TileBindingKey,
     ) -> Result<PlaneFill, GpuError> {
+        let format = targets[0].texture().format();
+        if format == PLANE_FORMAT_R16 && self.fast.is_some() {
+            return self.bind_fast_planes(targets, tile_source);
+        }
+        let [y, cb, cr] = targets;
+        let build_bind_groups = |stage: &Stage, label: &str| {
+            with_error_scope_kind(&self.device, || {
+                let bind_groups: Box<[Option<wgpu::BindGroup>; DECOMPOSITION_LEVELS]> =
+                    Box::new(std::array::from_fn(|index| {
+                        let level = &self.idwt_stages[index];
+                        level.writes_plane.then(|| {
+                            if let Some(ll_f16) = &self.ll_f16 {
+                                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some(label),
+                                    layout: &stage.layout,
+                                    entries: &[
+                                        entry(0, &self.pyramid),
+                                        entry(2, &level.params),
+                                        texture(3, y),
+                                        texture(4, cb),
+                                        texture(5, cr),
+                                        entry(6, ll_f16),
+                                    ],
+                                })
+                            } else {
+                                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some(label),
+                                    layout: &stage.layout,
+                                    entries: &[
+                                        entry(0, &self.pyramid),
+                                        entry(2, &level.params),
+                                        texture(3, y),
+                                        texture(4, cb),
+                                        texture(5, cr),
+                                    ],
+                                })
+                            }
+                        })
+                    }));
+                PlaneFill::Store {
+                    pipeline: stage.pipeline.clone(),
+                    plane_y_full_pipeline: None,
+                    plane_y_ll_pipeline: None,
+                    plane_y_lh_pipeline: None,
+                    ll_pipeline: None,
+                    coarse_pipeline: None,
+                    coarse_f16_pipeline: None,
+                    mixed_pipeline: None,
+                    l1_ll_pipeline: None,
+                    l1_lh_pipeline: None,
+                    l1_full_pipeline: None,
+                    plane_y_masked_bind_group: None,
+                    l1_masked_bind_group: None,
+                    bind_groups,
+                    fast_tiles: false,
+                }
+            })
+        };
+
+        if format == PLANE_FORMAT_R16 {
+            let stage = self
+                .r16_plane_pipeline
+                .get_buffer(&self.device, self.shader_f16)?;
+            return build_bind_groups(&stage, "idwt planes r16").map_err(|error| match error {
+                ScopedError::Validation(message) => GpuError::Texture(format!(
+                    "a target view is unsuitable for 16-bit plane stores: {message}"
+                )),
+                ScopedError::Device(error) => error,
+            });
+        }
+
         let storage = wgpu::TextureUsages::STORAGE_BINDING;
         let all_storage = self.stores_planes()
             && targets
@@ -2281,13 +2487,13 @@ impl Decoder {
         });
 
         if self.texture_idwt && self.fast.is_some() {
-            let stages = self.texture_idwt_pipelines.get_r8_texture(
+            let stages = self.r16_plane_pipeline.get_r8_texture(
                 &self.device,
                 self.native_f16,
                 self.subgroup_quads,
                 self.texture_wg128,
             )?;
-            let coarse_stages = self.texture_idwt_pipelines.get_texture_coarse(
+            let coarse_stages = self.r16_plane_pipeline.get_texture_coarse(
                 &self.device,
                 self.native_f16,
                 self.subgroup_quads,
@@ -2338,58 +2544,7 @@ impl Decoder {
         let Some(stage) = self.idwt_planes.as_deref() else {
             return Ok(PlaneFill::Copy);
         };
-        let [y, cb, cr] = targets;
-        match with_error_scope_kind(&self.device, || {
-            let bind_groups: Box<[Option<wgpu::BindGroup>; DECOMPOSITION_LEVELS]> =
-                Box::new(std::array::from_fn(|index| {
-                    let level = &self.idwt_stages[index];
-                    level.writes_plane.then(|| {
-                        if let Some(ll_f16) = &self.ll_f16 {
-                            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                                label: Some("idwt planes"),
-                                layout: &stage.layout,
-                                entries: &[
-                                    entry(0, &self.pyramid),
-                                    entry(2, &level.params),
-                                    texture(3, y),
-                                    texture(4, cb),
-                                    texture(5, cr),
-                                    entry(6, ll_f16),
-                                ],
-                            })
-                        } else {
-                            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                                label: Some("idwt planes"),
-                                layout: &stage.layout,
-                                entries: &[
-                                    entry(0, &self.pyramid),
-                                    entry(2, &level.params),
-                                    texture(3, y),
-                                    texture(4, cb),
-                                    texture(5, cr),
-                                ],
-                            })
-                        }
-                    })
-                }));
-            PlaneFill::Store {
-                pipeline: stage.pipeline.clone(),
-                plane_y_full_pipeline: None,
-                plane_y_ll_pipeline: None,
-                plane_y_lh_pipeline: None,
-                ll_pipeline: None,
-                coarse_pipeline: None,
-                coarse_f16_pipeline: None,
-                mixed_pipeline: None,
-                l1_ll_pipeline: None,
-                l1_lh_pipeline: None,
-                l1_full_pipeline: None,
-                plane_y_masked_bind_group: None,
-                l1_masked_bind_group: None,
-                bind_groups,
-                fast_tiles: false,
-            }
-        }) {
+        match build_bind_groups(stage, "idwt planes") {
             Ok(fill) => Ok(fill),
             Err(ScopedError::Validation(_)) if all_copy => Ok(PlaneFill::Copy),
             Err(ScopedError::Validation(message)) => Err(GpuError::Texture(format!(
@@ -2399,6 +2554,8 @@ impl Decoder {
         }
     }
 
+    /// [`plane_fill`](Self::plane_fill), reusing the fast inverse transform's
+    /// bind groups when `(targets, tile_source)` match a cached entry.
     fn plane_fill_cached(
         &mut self,
         targets: [&wgpu::TextureView; 3],
@@ -2448,6 +2605,151 @@ impl Decoder {
         Ok(fill)
     }
 
+    /// Bind groups for every level of the fast 16-bit inverse transform.
+    ///
+    /// Levels that do not write a plane still bind a group, aimed at 1×1
+    /// stand-in textures, because the pipeline's plane bindings are always
+    /// there. Every level reads the quad buffers: a coarser level writes the
+    /// lowpass the next finer level reads.
+    fn bind_fast_planes(
+        &self,
+        targets: [&wgpu::TextureView; 3],
+        tile_source: TileBindingKey,
+    ) -> Result<PlaneFill, GpuError> {
+        if self.texture_idwt {
+            let texture_stages = self.r16_plane_pipeline.get_texture(
+                &self.device,
+                self.native_f16,
+                self.subgroup_quads,
+                self.texture_wg128,
+            )?;
+            let coarse_stages = self.r16_plane_pipeline.get_texture_coarse(
+                &self.device,
+                self.native_f16,
+                self.subgroup_quads,
+                self.texture_wg128,
+            )?;
+            let yuv420_plane_y = self.assembler.layout().chroma() == ChromaSubsampling::Yuv420;
+            let active_plane_stage = if yuv420_plane_y {
+                &texture_stages.plane_y
+            } else {
+                &texture_stages.plane
+            };
+            let active_plane_ll_stage = yuv420_plane_y.then_some(&texture_stages.plane_y_ll);
+            let active_plane_full_stage = yuv420_plane_y.then_some(&texture_stages.plane_y_full);
+            return self
+                .bind_texture_planes(
+                    &texture_stages.ll_out,
+                    active_plane_stage,
+                    active_plane_ll_stage,
+                    yuv420_plane_y
+                        .then_some(texture_stages.plane_y_lh.as_ref())
+                        .flatten(),
+                    active_plane_full_stage,
+                    &texture_stages.mixed,
+                    yuv420_plane_y
+                        .then_some(texture_stages.l1_ll_mixed.as_ref())
+                        .flatten(),
+                    yuv420_plane_y
+                        .then_some(texture_stages.l1_lh_mixed.as_ref())
+                        .flatten(),
+                    yuv420_plane_y
+                        .then_some(texture_stages.l1_full_mixed.as_ref())
+                        .flatten(),
+                    &coarse_stages,
+                    targets,
+                    yuv420_plane_y,
+                    tile_source,
+                )
+                .map_err(|error| match error {
+                    ScopedError::Validation(message) => GpuError::Texture(format!(
+                        "a target view is unsuitable for 16-bit plane stores: {message}"
+                    )),
+                    ScopedError::Device(error) => error,
+                });
+        }
+        let stage = self
+            .r16_plane_pipeline
+            .get_buffer(&self.device, self.shader_f16)?;
+        let fast = self.fast.as_ref().expect("fast r16 tiles");
+        let (tile_buffer, tile_base_offset) = match tile_source {
+            TileBindingKey::SharedTileIds => (&fast.tile_ids, 0),
+            TileBindingKey::UmaSlot { slot_index, .. } => {
+                let slot = self.uploads.slot(slot_index);
+                (slot.storage_buffer(), slot.tiles_offset)
+            }
+        };
+        let [y, cb, cr] = targets;
+        let planes = [y, cb, cr];
+        with_error_scope_kind(&self.device, || {
+            let bind_groups = Box::new(std::array::from_fn(|index| {
+                let level = &self.idwt_stages[index];
+                let views = if level.writes_plane {
+                    planes
+                } else {
+                    fast.dummy_views
+                        .as_ref()
+                        .expect("r16 dummy views exist when r16_planes is enabled")
+                        .each_ref()
+                };
+                let region = &fast.regions[index];
+                Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("idwt planes r16"),
+                    layout: &stage.layout,
+                    entries: &[
+                        entry(0, &self.pyramid),
+                        entry(2, &fast.quad_params[index]),
+                        texture(3, views[0]),
+                        texture(4, views[1]),
+                        texture(5, views[2]),
+                        entry(6, &fast.quads_f16),
+                        entry(7, &fast.quads_f32),
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: tile_buffer,
+                                offset: tile_base_offset + region.offset,
+                                size: std::num::NonZeroU64::new(region.size),
+                            }),
+                        },
+                    ],
+                }))
+            }));
+            PlaneFill::Store {
+                pipeline: stage.pipeline.clone(),
+                plane_y_full_pipeline: None,
+                plane_y_ll_pipeline: None,
+                plane_y_lh_pipeline: None,
+                ll_pipeline: None,
+                coarse_pipeline: None,
+                coarse_f16_pipeline: None,
+                mixed_pipeline: None,
+                l1_ll_pipeline: None,
+                l1_lh_pipeline: None,
+                l1_full_pipeline: None,
+                plane_y_masked_bind_group: None,
+                l1_masked_bind_group: None,
+                bind_groups,
+                fast_tiles: true,
+            }
+        })
+        .map_err(|error| match error {
+            ScopedError::Validation(message) => GpuError::Texture(format!(
+                "a target view is unsuitable for 16-bit plane stores: {message}"
+            )),
+            ScopedError::Device(error) => error,
+        })
+    }
+
+    /// Bind groups for the split-precision texture inverse.
+    ///
+    /// Coarse levels (`decomposition > TEXTURE_FP16_LEVELS`) sample `coded_f32`
+    /// and ping-pong `lowpass_f32` in full f32 precision. Level 2 lifts in f32
+    /// from `lowpass_f32` and `coded_f16` and stores `rgba16float` into
+    /// `lowpass_f16_l2`. Fine levels sample `coded_f16`: level 1 consumes
+    /// `lowpass_f16_l2` and writes `lowpass_f16` (plus chroma planes in YUV420
+    /// via `mixed_stage`), and level 0 consumes `lowpass_f16` and stores
+    /// directly into the target planes.
     #[allow(clippy::too_many_arguments)]
     fn bind_texture_planes(
         &self,
@@ -2516,7 +2818,7 @@ impl Decoder {
                         label: Some(label),
                         layout: stage_layout,
                         entries: &[
-                            entry(2, &level.params),
+                            entry(2, &fast.quad_params[index]),
                             tile_binding,
                             texture(10, coded),
                             texture(11, ll_in),
@@ -2527,7 +2829,7 @@ impl Decoder {
                 } else if decomposition == 0 {
                     let entries: &[wgpu::BindGroupEntry<'_>] = if yuv420_plane_y {
                         &[
-                            entry(2, &level.params),
+                            entry(2, &fast.quad_params[index]),
                             texture(3, planes[0]),
                             tile_binding,
                             texture(10, &images.coded_f16_view),
@@ -2536,7 +2838,7 @@ impl Decoder {
                         ]
                     } else {
                         &[
-                            entry(2, &level.params),
+                            entry(2, &fast.quad_params[index]),
                             texture(3, planes[0]),
                             texture(4, planes[1]),
                             texture(5, planes[2]),
@@ -2552,11 +2854,13 @@ impl Decoder {
                         entries,
                     }))
                 } else if level.writes_plane {
+                    // YUV420 level 1 writes Y lowpass into `lowpass_f16` and
+                    // chroma directly to target planes.
                     Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("idwt texture"),
                         layout: &mixed_stage.layout,
                         entries: &[
-                            entry(2, &level.params),
+                            entry(2, &fast.quad_params[index]),
                             texture(3, planes[0]),
                             texture(4, planes[1]),
                             texture(5, planes[2]),
@@ -2572,7 +2876,7 @@ impl Decoder {
                         label: Some("idwt texture ll"),
                         layout: &ll_stage.layout,
                         entries: &[
-                            entry(2, &level.params),
+                            entry(2, &fast.quad_params[index]),
                             tile_binding,
                             texture(10, &images.coded_f16_view),
                             texture(11, &images.lowpass_f16_l2_view),
@@ -2588,7 +2892,7 @@ impl Decoder {
                     label: Some("idwt texture plane y masked"),
                     layout: &plane_stage.layout,
                     entries: &[
-                        entry(2, &self.idwt_stages[l0_index].params),
+                        entry(2, &fast.quad_params[l0_index]),
                         texture(3, planes[0]),
                         wgpu::BindGroupEntry {
                             binding: 9,
@@ -2610,7 +2914,7 @@ impl Decoder {
                     label: Some("idwt texture l1 masked"),
                     layout: &mixed_stage.layout,
                     entries: &[
-                        entry(2, &self.idwt_stages[l1_index].params),
+                        entry(2, &fast.quad_params[l1_index]),
                         texture(3, planes[0]),
                         texture(4, planes[1]),
                         texture(5, planes[2]),
@@ -2662,13 +2966,13 @@ impl Decoder {
         }) {
             return Ok(Arc::clone(fill));
         }
-        let packed_stages = self.texture_idwt_pipelines.get_packed_texture(
+        let packed_stages = self.r16_plane_pipeline.get_packed_texture(
             &self.device,
             self.native_f16,
             self.subgroup_quads,
             self.texture_wg128,
         )?;
-        let coarse_stages = self.texture_idwt_pipelines.get_texture_coarse(
+        let coarse_stages = self.r16_plane_pipeline.get_texture_coarse(
             &self.device,
             self.native_f16,
             self.subgroup_quads,
@@ -2767,7 +3071,7 @@ impl Decoder {
                         label: Some(label),
                         layout: stage_layout,
                         entries: &[
-                            entry(2, &level.params),
+                            entry(2, &fast.quad_params[index]),
                             tile_binding,
                             texture(10, coded),
                             texture(11, ll_in),
@@ -2781,7 +3085,7 @@ impl Decoder {
                         layout: &active_plane_stage.layout,
                         entries: &[
                             entry(1, &self.packed),
-                            entry(2, &level.params),
+                            entry(2, &fast.quad_params[index]),
                             tile_binding,
                             texture(10, &images.coded_f16_view),
                             texture(11, &images.lowpass_f16_view),
@@ -2794,7 +3098,7 @@ impl Decoder {
                         layout: &stages.mixed.layout,
                         entries: &[
                             entry(1, &self.packed),
-                            entry(2, &level.params),
+                            entry(2, &fast.quad_params[index]),
                             tile_binding,
                             texture(10, &images.coded_f16_view),
                             texture(11, &images.lowpass_f16_l2_view),
@@ -2807,7 +3111,7 @@ impl Decoder {
                         label: Some("idwt packed texture ll"),
                         layout: &stages.ll_out.layout,
                         entries: &[
-                            entry(2, &level.params),
+                            entry(2, &fast.quad_params[index]),
                             tile_binding,
                             texture(10, &images.coded_f16_view),
                             texture(11, &images.lowpass_f16_l2_view),
@@ -2824,7 +3128,7 @@ impl Decoder {
                     layout: &active_plane_stage.layout,
                     entries: &[
                         entry(1, &self.packed),
-                        entry(2, &self.idwt_stages[l0_index].params),
+                        entry(2, &fast.quad_params[l0_index]),
                         wgpu::BindGroupEntry {
                             binding: 9,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -2846,7 +3150,7 @@ impl Decoder {
                     layout: &stages.mixed.layout,
                     entries: &[
                         entry(1, &self.packed),
-                        entry(2, &self.idwt_stages[l1_index].params),
+                        entry(2, &fast.quad_params[l1_index]),
                         wgpu::BindGroupEntry {
                             binding: 9,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -2900,36 +3204,42 @@ impl Decoder {
         };
         match read {
             Read::Yuv => FastTargetKind::None,
-            Read::Planes(targets) => match prepared_planes {
-                Some(PlaneFill::Store {
-                    fast_tiles: false, ..
-                }) => FastTargetKind::None,
-                Some(PlaneFill::Store {
-                    fast_tiles: true, ..
-                }) => FastTargetKind::PlaneR8,
-                Some(PlaneFill::Copy) => {
-                    if self.texture_idwt {
-                        FastTargetKind::Packed
-                    } else {
-                        FastTargetKind::None
+            Read::Planes(targets) => {
+                if targets[0].texture().format() == PLANE_FORMAT_R16 {
+                    FastTargetKind::R16Planes
+                } else {
+                    match prepared_planes {
+                        Some(PlaneFill::Store {
+                            fast_tiles: false, ..
+                        }) => FastTargetKind::None,
+                        Some(PlaneFill::Store {
+                            fast_tiles: true, ..
+                        }) => FastTargetKind::PlaneR8,
+                        Some(PlaneFill::Copy) => {
+                            if self.texture_idwt {
+                                FastTargetKind::Packed
+                            } else {
+                                FastTargetKind::None
+                            }
+                        }
+                        None => {
+                            let stores_r8 = self.stores_planes()
+                                && targets.iter().all(|t| {
+                                    t.texture()
+                                        .usage()
+                                        .contains(wgpu::TextureUsages::STORAGE_BINDING)
+                                });
+                            if stores_r8 && self.texture_idwt {
+                                FastTargetKind::PlaneR8
+                            } else if !stores_r8 && self.texture_idwt {
+                                FastTargetKind::Packed
+                            } else {
+                                FastTargetKind::None
+                            }
+                        }
                     }
                 }
-                None => {
-                    let stores_r8 = self.stores_planes()
-                        && targets.iter().all(|t| {
-                            t.texture()
-                                .usage()
-                                .contains(wgpu::TextureUsages::STORAGE_BINDING)
-                        });
-                    if stores_r8 && self.texture_idwt {
-                        FastTargetKind::PlaneR8
-                    } else if !stores_r8 && self.texture_idwt {
-                        FastTargetKind::Packed
-                    } else {
-                        FastTargetKind::None
-                    }
-                }
-            },
+            }
             Read::Nothing | Read::Rgb | Read::Texture(_) => {
                 if self.texture_idwt {
                     FastTargetKind::Packed
@@ -3694,32 +4004,45 @@ impl Decoder {
         Ok(())
     }
 
-    /// An error unless `targets` show three different textures in
-    /// [`PLANE_FORMAT`] that the Y, Cb and Cr planes, in that order, can be
-    /// copied into (or stored into with `STORAGE_BINDING` where supported).
+    /// An error unless `targets` show three different textures of the same
+    /// format in [`PLANE_FORMATS`] that the Y, Cb and Cr planes, in that
+    /// order, can be written into.
     fn check_plane_targets(&self, targets: [&wgpu::TextureView; 3]) -> Result<(), GpuError> {
-        let can_store = self.stores_planes()
+        let format = targets[0].texture().format();
+        let can_store_r8 = format == PLANE_FORMAT
+            && self.stores_planes()
             && targets.iter().all(|target| {
                 target
                     .texture()
                     .usage()
                     .contains(wgpu::TextureUsages::STORAGE_BINDING)
             });
-        let usage = if can_store {
-            wgpu::TextureUsages::STORAGE_BINDING
-        } else {
-            wgpu::TextureUsages::COPY_DST
-        };
         for (component, target) in Component::ALL.into_iter().zip(targets) {
             let texture = target.texture();
             let size = self.layout().plane_size(component);
+            let tex_format = texture.format();
+            let usage = if tex_format == PLANE_FORMAT_R16 || can_store_r8 {
+                wgpu::TextureUsages::STORAGE_BINDING
+            } else {
+                wgpu::TextureUsages::COPY_DST
+            };
             if let Some(problem) =
-                target_problem(texture, &[PLANE_FORMAT], usage, "the plane's", size)
+                target_problem(texture, &PLANE_FORMATS, usage, "the plane's", size)
             {
                 return Err(GpuError::Texture(format!(
                     "the texture of the {component:?} plane {problem}"
                 )));
             }
+            if tex_format != format {
+                return Err(GpuError::Texture(format!(
+                    "the texture of the {component:?} plane is {tex_format:?}, expected {format:?} to match the Y plane"
+                )));
+            }
+        }
+        if format == PLANE_FORMAT_R16 && !self.r16_planes {
+            return Err(GpuError::Unsupported(
+                "16-bit normalised plane textures require the TEXTURE_FORMAT_16BIT_NORM GPU feature, which this device does not support".to_owned(),
+            ));
         }
         let [y, cb, cr] = targets.map(|target| target.texture());
         if y == cb || y == cr || cb == cr {
@@ -3919,11 +4242,11 @@ impl Decoder {
                 let stages = self
                     .quad_dequant
                     .as_ref()
-                    .expect("fast texture path has quad dequant");
+                    .expect("fast r16 has quad dequant");
                 let bg = slot
                     .quad_dequant_bind_group
                     .as_ref()
-                    .expect("fast texture path has quad bind group");
+                    .expect("fast r16 quad bind group");
                 (&stages.clear.pipeline, &stages.main.pipeline, bg)
             } else {
                 (
@@ -5101,7 +5424,7 @@ mod tests {
     use super::*;
     use crate::gpu::context::test_context;
 
-    /// Runs `fn_name` (`to_unorm8`) cut out of `source` on
+    /// Runs `fn_name` (`to_unorm8` or `to_unorm16`) cut out of `source` on
     /// `values` on the GPU and returns the rounded float levels.
     fn quantise_on_gpu(
         context: &GpuContext,
@@ -5189,6 +5512,20 @@ mod tests {
         )
         .iter()
         .map(|&level| level as u8)
+        .collect()
+    }
+
+    /// Runs `to_unorm16` of `idwt_planes_r16.wgsl` on `values` on the GPU and
+    /// returns the 16-bit levels.
+    fn to_unorm16_on_gpu(context: &GpuContext, values: &[f32]) -> Vec<u16> {
+        quantise_on_gpu(
+            context,
+            super::super::shader_sources::IDWT_PLANES_R16,
+            "to_unorm16",
+            values,
+        )
+        .iter()
+        .map(|&level| level as u16)
         .collect()
     }
 
@@ -5564,22 +5901,176 @@ mod tests {
     }
 
     #[test]
-    fn an_even_frame_uses_the_texture_inverse() {
+    fn the_last_level_r16_rounds_ties_to_even_like_the_cpu() {
         let Some(context) = test_context() else {
             return;
         };
 
+        // Include many exact ties (k + 0.5) / 65535, adjacent ULPs around ties,
+        // 10-bit code levels, and out-of-range clamped values.
+        let mut values = Vec::new();
+        let mut exact_ties = 0usize;
+        for k in (0u16..65535).step_by(31) {
+            let boundary = (f32::from(k) + 0.5) / 65535.0;
+            if boundary * 65535.0 == f32::from(k) + 0.5 {
+                exact_ties += 1;
+            }
+            values.push(boundary.next_down());
+            values.push(boundary);
+            values.push(boundary.next_up());
+        }
+        assert!(exact_ties >= 40, "only {exact_ties} exact ties");
+
+        values.extend([
+            0.0,
+            1.0 / 1023.0,
+            0.5,
+            511.0 / 1023.0,
+            512.0 / 1023.0,
+            1.0,
+            -10.0,
+            -0.25,
+            -f32::MIN_POSITIVE,
+            f32::MIN_POSITIVE,
+            1.0 - 1e-6,
+            1.0 + 1e-6,
+            1.5,
+            10.0,
+        ]);
+
+        let expected: Vec<u16> = values.iter().copied().map(crate::cpu::unorm16).collect();
+        assert_eq!(to_unorm16_on_gpu(context, &values), expected);
+    }
+
+    #[test]
+    fn r16_plane_fill_stores_and_rejects_non_storage_views() {
+        let Some(context) = test_context() else {
+            return;
+        };
+        if !context.supports_plane_format(PLANE_FORMAT_R16) {
+            return;
+        }
+        let decoder = Decoder::new(context, 64, 32, ChromaSubsampling::Yuv420).expect("decoder");
+        let textures = Component::ALL.map(|component| {
+            decoder
+                .create_plane_texture_with_format(component, PLANE_FORMAT_R16)
+                .expect("r16 plane texture")
+        });
+        let plain_views = textures
+            .each_ref()
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        match decoder
+            .plane_fill(plain_views.each_ref())
+            .expect("r16 plane_fill")
+        {
+            PlaneFill::Store {
+                bind_groups,
+                fast_tiles,
+                ..
+            } => {
+                let fast = !context.supports_f16();
+                assert_eq!(fast_tiles, fast);
+                let expected = if fast {
+                    vec![true, true, true, true, true]
+                } else {
+                    vec![false, false, false, true, true]
+                };
+                assert_eq!(
+                    bind_groups.iter().map(Option::is_some).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            PlaneFill::Copy => panic!("r16 planes must always store, never copy"),
+        }
+
+        // A view restricted to TEXTURE_BINDING must fail with GpuError::Texture,
+        // never silently falling back to Copy.
+        let sampled = wgpu::TextureViewDescriptor {
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            ..Default::default()
+        };
+        let sampled_views = textures
+            .each_ref()
+            .map(|texture| texture.create_view(&sampled));
+        let outcome = decoder.plane_fill(sampled_views.each_ref());
+        assert!(matches!(outcome, Err(GpuError::Texture(_))));
+    }
+
+    #[test]
+    fn r16_record_error_preserves_previously_assembled_frame() {
+        let Some(context) = test_context() else {
+            return;
+        };
+        if !context.supports_plane_format(PLANE_FORMAT_R16) {
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/noise_192x136_420.pwv1");
+        let bytes = std::fs::read(&path).expect("testdata");
+        let file = crate::bitstream::Pwv1File::parse(&bytes).expect("pwv1");
+        let frame_a = file.frames().next().expect("frame").expect("valid frame");
+        let frame_b = empty_frame(192, 136, ChromaSubsampling::Yuv420);
+
+        let mut reference_decoder =
+            Decoder::new(context, 192, 136, ChromaSubsampling::Yuv420).expect("decoder");
+        let reference_a = reference_decoder.decode(frame_a).expect("decode Frame A");
+        let reference_b = reference_decoder.decode(&frame_b).expect("decode Frame B");
+        assert_ne!(reference_a.planes[0].data, reference_b.planes[0].data);
+
+        let mut decoder =
+            Decoder::new(context, 192, 136, ChromaSubsampling::Yuv420).expect("decoder");
+        decoder.push_packet(frame_a).expect("push Frame A");
+        assert!(decoder.is_ready(false));
+
+        let textures = Component::ALL.map(|component| {
+            decoder
+                .create_plane_texture_with_format(component, PLANE_FORMAT_R16)
+                .expect("r16 plane texture")
+        });
+        let sampled = wgpu::TextureViewDescriptor {
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            ..Default::default()
+        };
+        let sampled_views = textures
+            .each_ref()
+            .map(|texture| texture.create_view(&sampled));
+
+        let mut encoder = context
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let outcome =
+            decoder.record_to_plane_textures(&frame_b, sampled_views.each_ref(), &mut encoder);
+        assert!(matches!(outcome, Err(GpuError::Texture(_))), "{outcome:?}");
+
+        let decoded = decoder
+            .decode_assembled()
+            .expect("decode preserved Frame A");
+        for component in Component::ALL {
+            let i = component.index();
+            assert_eq!(decoded.planes[i].data, reference_a.planes[i].data);
+        }
+    }
+
+    #[test]
+    fn an_even_frame_uses_the_texture_inverse() {
+        let Some(context) = test_context() else {
+            return;
+        };
+        if !context.supports_plane_format(PLANE_FORMAT_R16) || context.supports_f16() {
+            return;
+        }
+
         let even = Decoder::new(context, 64, 64, ChromaSubsampling::Yuv420).expect("64x64");
-        assert_eq!(even.texture_idwt, !context.supports_f16());
+        assert!(even.texture_idwt);
         let odd_l4 = Decoder::new(context, 160, 128, ChromaSubsampling::Yuv420).expect("160x128");
-        assert_eq!(odd_l4.texture_idwt, !context.supports_f16());
+        assert!(odd_l4.texture_idwt);
         let phone =
             Decoder::new(context, 2400, 1080, ChromaSubsampling::Yuv420).expect("2400x1080");
-        assert_eq!(phone.texture_idwt, !context.supports_f16());
+        assert!(phone.texture_idwt);
         // 4K bands are even and the atlas fits a normal device limit.
         let _large =
             Decoder::new(context, 3840, 2160, ChromaSubsampling::Yuv420).expect("3840x2160");
-        assert_eq!(_large.texture_idwt, !context.supports_f16());
+        assert!(_large.texture_idwt);
 
         let width = 256u32;
         let height = 128u32;
@@ -5612,10 +6103,11 @@ mod tests {
 
         let mut decoder =
             Decoder::new(context, width, height, ChromaSubsampling::Yuv420).expect("decoder");
+        assert!(decoder.texture_idwt);
         let textures = Component::ALL.map(|component| {
             decoder
-                .create_plane_texture(component)
-                .expect("plane texture")
+                .create_plane_texture_with_format(component, PLANE_FORMAT_R16)
+                .expect("r16")
         });
         let views = textures
             .each_ref()
@@ -5623,20 +6115,44 @@ mod tests {
         decoder.push_packet(&packet).expect("push");
         decoder
             .decode_assembled_to_plane_textures(views.each_ref())
-            .expect("8-bit plane decode");
+            .expect("r16 decode");
 
         for (component, texture) in Component::ALL.into_iter().zip(&textures) {
-            let gpu = read_r8(context, texture);
-            let cpu8 = cpu_frame.planes[component.index()].to_unorm8();
+            let gpu = read_r16(context, texture);
+            let cpu = cpu_frame.planes[component.index()].to_unorm16();
             let max_diff = gpu
                 .iter()
-                .zip(&cpu8)
+                .zip(&cpu)
                 .map(|(&a, &b)| a.abs_diff(b))
                 .max()
                 .unwrap_or(0);
+            let squared: u128 = gpu
+                .iter()
+                .zip(&cpu)
+                .map(|(&a, &b)| {
+                    let d = i64::from(a) - i64::from(b);
+                    (d * d) as u128
+                })
+                .sum();
+            let db = if squared == 0 {
+                f64::INFINITY
+            } else {
+                let mse = squared as f64 / cpu.len() as f64;
+                10.0 * (65535.0 * 65535.0 / mse).log10()
+            };
+            // L0/L1 use native `vec2<f16>` workgroup storage when `SHADER_F16`
+            // is available (measured: Y max_diff=56, psnr=73.71 dB on RADV) and
+            // `pack2x16float` otherwise (measured: Y max_diff=73, psnr=70.62 dB
+            // on Tegra X1). 1 LSB of 10-bit is 64 u16 codes (~62 dB floor).
+            println!("{component:?} texture inverse max_diff={max_diff} psnr={db:.2}");
+            let (max_allowed, min_psnr) = if context.supports_native_f16() {
+                (64, 73.0)
+            } else {
+                (80, 70.0)
+            };
             assert!(
-                max_diff <= 2,
-                "{component:?} texture inverse 8-bit max_diff={max_diff}"
+                max_diff <= max_allowed && db >= min_psnr,
+                "{component:?} texture inverse max_diff={max_diff} psnr={db:.2}"
             );
         }
 
@@ -5659,7 +6175,7 @@ mod tests {
         let Some(context) = test_context() else {
             return;
         };
-        if context.supports_f16() {
+        if !context.supports_plane_format(PLANE_FORMAT_R16) || context.supports_f16() {
             return;
         }
 
@@ -5729,7 +6245,7 @@ mod tests {
         // the staged `l0_masked_region` tile IDs without overlapping `payload`.
         decoder.push_packet(partial_packet).expect("push partial");
         decoder.prepare_dequant_work(true, false, false);
-        decoder.prepare_fast_tiles(FastTargetKind::Packed, false, false);
+        decoder.prepare_fast_tiles(FastTargetKind::R16Planes, false, false);
         let fast = decoder.fast.as_ref().expect("fast tiles");
         assert!(fast.l0_masked_count > 0, "expected masked L0 tiles");
         let tiles = fast.pending_tile_bytes().to_vec();
@@ -5837,8 +6353,8 @@ mod tests {
         decoder.clear();
         let textures = Component::ALL.map(|component| {
             decoder
-                .create_plane_texture(component)
-                .expect("plane texture")
+                .create_plane_texture_with_format(component, PLANE_FORMAT_R16)
+                .expect("r16")
         });
         let views = textures
             .each_ref()
@@ -5870,17 +6386,25 @@ mod tests {
         assembler.push_packet(partial_packet3).expect("cpu partial");
         let cpu_frame = crate::cpu::decode_frame(&assembler.frame()).expect("cpu decode");
         for (component, texture) in Component::ALL.into_iter().zip(&textures) {
-            let gpu = read_r8(context, texture);
-            let cpu = cpu_frame.planes[component.index()].to_unorm8();
+            let gpu = read_r16(context, texture);
+            let cpu = cpu_frame.planes[component.index()].to_unorm16();
             let max_diff = gpu
                 .iter()
                 .zip(&cpu)
                 .map(|(&a, &b)| a.abs_diff(b))
                 .max()
                 .unwrap_or(0);
+            // L0/L1 fp16 workgroup packing (matching other decoders' `packHalf2x16`
+            // on the 10-bit path) measures Y max_diff=73, Cb/Cr=0 here.
+            // 1 LSB of 10-bit is 64 u16 codes (~62 dB floor).
+            let max_allowed = if context.supports_native_f16() {
+                80
+            } else {
+                96
+            };
             assert!(
-                max_diff <= 2,
-                "{component:?} masked L0 8-bit max_diff={max_diff}"
+                max_diff <= max_allowed,
+                "{component:?} masked L0 r16 max_diff={max_diff}"
             );
         }
     }
@@ -6088,12 +6612,12 @@ mod tests {
             );
         }
 
-        // 4. Direct tile_ids + dequant_work + Arc<PlaneFill> cache on 8-bit planes.
-        {
+        // 4. Direct tile_ids + dequant_work + Arc<PlaneFill> cache on r16 planes.
+        if context.supports_plane_format(PLANE_FORMAT_R16) {
             let textures = Component::ALL.map(|component| {
                 decoder
-                    .create_plane_texture(component)
-                    .expect("plane texture")
+                    .create_plane_texture_with_format(component, PLANE_FORMAT_R16)
+                    .expect("r16")
             });
             let views = textures
                 .each_ref()
@@ -6101,19 +6625,19 @@ mod tests {
             decoder.clear();
             decoder
                 .push_record_spans(&spans)
-                .expect("push_record_spans planes #1");
+                .expect("push_record_spans r16 #1");
             assert!(decoder.direct_slot.is_some());
             decoder
                 .submit_assembled_to_plane_textures(views.each_ref())
-                .expect("submit planes #1");
+                .expect("submit r16 #1");
             decoder.clear();
             decoder
                 .push_record_spans(&spans)
-                .expect("push_record_spans planes #2");
+                .expect("push_record_spans r16 #2");
             assert!(decoder.direct_slot.is_some());
             decoder
                 .submit_assembled_to_plane_textures(views.each_ref())
-                .expect("submit planes #2");
+                .expect("submit r16 #2");
             decoder
                 .device()
                 .poll(wgpu::PollType::wait_indefinitely())
@@ -6125,17 +6649,25 @@ mod tests {
             assembler.push_packet(frame).expect("cpu frame");
             let cpu_frame = crate::cpu::decode_frame(&assembler.frame()).expect("cpu decode");
             for (component, texture) in Component::ALL.into_iter().zip(&textures) {
-                let gpu = read_r8(context, texture);
-                let cpu = cpu_frame.planes[component.index()].to_unorm8();
+                let gpu = read_r16(context, texture);
+                let cpu = cpu_frame.planes[component.index()].to_unorm16();
                 let max_diff = gpu
                     .iter()
                     .zip(&cpu)
                     .map(|(&a, &b)| a.abs_diff(b))
                     .max()
                     .unwrap_or(0);
+                // DX12 SM 5.1 `f32tof16` truncates toward zero instead of RNE,
+                // landing up to ~85 u16 codes (~1.33 10-bit LSBs) on high-noise
+                // frames when native f16 is unavailable.
+                let max_allowed = if context.supports_native_f16() {
+                    80
+                } else {
+                    96
+                };
                 assert!(
-                    max_diff <= 1,
-                    "{component:?} direct planes max_diff={max_diff}"
+                    max_diff <= max_allowed,
+                    "{component:?} direct r16 max_diff={max_diff}"
                 );
             }
         }
@@ -6146,7 +6678,7 @@ mod tests {
         let Some(context) = test_context() else {
             return;
         };
-        if context.supports_f16() {
+        if !context.supports_plane_format(PLANE_FORMAT_R16) || context.supports_f16() {
             return;
         }
 
@@ -6230,8 +6762,8 @@ mod tests {
             Decoder::new(context, width, height, ChromaSubsampling::Yuv420).expect("reference");
         let ref_textures = Component::ALL.map(|component| {
             reference
-                .create_plane_texture(component)
-                .expect("ref plane")
+                .create_plane_texture_with_format(component, PLANE_FORMAT_R16)
+                .expect("ref r16")
         });
         let ref_views = ref_textures
             .each_ref()
@@ -6271,8 +6803,8 @@ mod tests {
 
         let textures = Component::ALL.map(|component| {
             decoder
-                .create_plane_texture(component)
-                .expect("plane texture")
+                .create_plane_texture_with_format(component, PLANE_FORMAT_R16)
+                .expect("r16")
         });
         let views = textures
             .each_ref()
@@ -6353,8 +6885,8 @@ mod tests {
                 .into_iter()
                 .zip(textures.iter().zip(&ref_textures))
             {
-                let got = read_r8(context, got_tex);
-                let expected = read_r8(context, ref_tex);
+                let got = read_r16(context, got_tex);
+                let expected = read_r16(context, ref_tex);
                 assert_eq!(
                     got, expected,
                     "slot {slot_idx} conceal={conceal} {component:?} mismatch"
@@ -6458,11 +6990,11 @@ mod tests {
 
         let fast = decoder.fast.as_ref().expect("fast tiles");
         assert!(
-            fast.cached_packed.iter().all(|(tile_source, _)| matches!(
-                tile_source,
+            fast.cached_planes.iter().all(|entry| matches!(
+                entry.tile_source,
                 TileBindingKey::UmaSlot { generation: 1, .. }
             )),
-            "expected all cached_packed entries to point to generation 1 after resize"
+            "expected all cached_planes entries to point to generation 1 after resize"
         );
     }
 
@@ -6540,7 +7072,7 @@ mod tests {
 
         let textures = Component::ALL.map(|component| {
             decoder
-                .create_plane_texture(component)
+                .create_plane_texture_with_format(component, PLANE_FORMAT)
                 .expect("plane texture")
         });
         let views = textures
@@ -6578,12 +7110,54 @@ mod tests {
         assert_eq!(unlocks.load(Ordering::SeqCst), frames);
     }
 
+    fn read_r16(context: &GpuContext, texture: &wgpu::Texture) -> Vec<u16> {
+        let width = texture.width();
+        let height = texture.height();
+        let row = width * 2;
+        let padded =
+            row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = context.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r16 readback"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        context.queue().submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| result.expect("map"));
+        context
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let mapped = slice.get_mapped_range().expect("mapped");
+        mapped
+            .chunks(padded as usize)
+            .flat_map(|line| {
+                line[..row as usize]
+                    .chunks_exact(2)
+                    .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            })
+            .collect()
+    }
+
     fn read_r8(context: &GpuContext, texture: &wgpu::Texture) -> Vec<u8> {
         let width = texture.width();
         let height = texture.height();
-        let row = width;
         let padded =
-            row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            width.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = context.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("r8 readback"),
             size: u64::from(padded) * u64::from(height),
@@ -6613,7 +7187,7 @@ mod tests {
         let mapped = slice.get_mapped_range().expect("mapped");
         mapped
             .chunks(padded as usize)
-            .flat_map(|line| line[..row as usize].iter().copied())
+            .flat_map(|line| line[..width as usize].iter().copied())
             .collect()
     }
 

@@ -4,12 +4,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::GpuError;
-use super::decoder::PLANE_FORMAT;
+use super::decoder::{PLANE_FORMAT, PLANE_FORMAT_R16};
 use super::pipelines::{
     CoarseTextureStages, EncoderPipelines, PackedTextureStages, Pipelines, QuadStages, RgbStages,
-    Stage, TextureStages, conceal_quads_tex_stage, conceal_stage, dequant_quads_tex_stages,
-    idwt_packed_texture_stages, idwt_planes_stage, idwt_texture_coarse_stages, idwt_texture_stages,
-    with_error_scope,
+    Stage, TextureStages, conceal_quads_stage, conceal_stage, dequant_quads_stages,
+    dequant_quads_tex_stages, idwt_packed_texture_stages, idwt_planes_r16_stage, idwt_planes_stage,
+    idwt_texture_coarse_stages, idwt_texture_stages, with_error_scope,
 };
 use super::resources::CachedUmaAllocator;
 
@@ -52,6 +52,12 @@ pub struct GpuOptions {
     /// (decisions D30, D34). Ignored with `strict_webgpu`.
     #[doc(hidden)]
     pub shared_uploads: bool,
+    /// Let the decoders write 16-bit normalised Y, Cb and Cr planes into
+    /// `r16unorm` storage textures where the adapter supports
+    /// [`wgpu::Features::TEXTURE_FORMAT_16BIT_NORM`]. Ignored with
+    /// `strict_webgpu`.
+    #[doc(hidden)]
+    pub r16_planes: bool,
     /// Let the inverse transform store intermediate wavelet levels in 16-bit
     /// floating-point (`f16`) where the adapter supports
     /// [`wgpu::Features::SHADER_F16`]. Ignored with `strict_webgpu`.
@@ -82,6 +88,7 @@ impl GpuOptions {
             timestamps: false,
             plane_stores: true,
             shared_uploads: true,
+            r16_planes: true,
             shader_f16: false,
             subgroup_quads: true,
             texture_wg128: None,
@@ -186,6 +193,9 @@ pub struct GpuContext {
     /// Whether the decoders write frames, and the encoders planes, where
     /// their shaders read them (decisions D53, D54).
     shared_uploads: bool,
+    /// Whether the decoders can store 16-bit normalised planes into `r16unorm`
+    /// storage textures.
+    r16_planes: bool,
     /// Whether the device enables `SHADER_F16` for `f16` intermediate iDWT
     /// storage.
     shader_f16: bool,
@@ -209,8 +219,9 @@ pub struct GpuContext {
     /// The decoders' pipeline for the concealment of frames drawn in part,
     /// built when one first conceals one (decision D66).
     conceal_pipeline: ConcealPipeline,
-    /// The decoders' texture-schedule inverse pipelines, built on first use.
-    texture_idwt_pipelines: TextureIdwtPipelines,
+    /// The decoders' inverse transform pipeline for `r16unorm` plane textures,
+    /// built on first 16-bit plane decode.
+    r16_plane_pipeline: R16PlanePipeline,
     /// Why the device was lost, once it has been; shared with the decoders
     /// and the encoders.
     lost: Arc<Mutex<Option<String>>>,
@@ -302,6 +313,8 @@ impl GpuContext {
         let plane_stores = options.plane_stores && !options.strict_webgpu && stores_planes(adapter);
         let shared_uploads =
             options.shared_uploads && !options.strict_webgpu && shares_memory(adapter);
+        let r16_planes =
+            options.r16_planes && !options.strict_webgpu && supports_r16_planes(adapter);
         let native_f16 =
             !options.strict_webgpu && adapter.features().contains(wgpu::Features::SHADER_F16);
         let subgroup_info = adapter.get_info();
@@ -319,6 +332,7 @@ impl GpuContext {
             plane_stores,
         );
         required_features.set(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS, shared_uploads);
+        required_features.set(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM, r16_planes);
         required_features.set(wgpu::Features::SHADER_F16, native_f16);
         required_features.set(wgpu::Features::SUBGROUP, subgroup_quads);
         wgpu::DeviceDescriptor {
@@ -401,6 +415,10 @@ impl GpuContext {
             .features()
             .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
             && shares_memory(&adapter);
+        let r16_planes = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+            && supports_r16_planes(&adapter);
         let native_f16 = device.features().contains(wgpu::Features::SHADER_F16);
         let shader_f16 = false;
         let subgroup_info = adapter.get_info();
@@ -439,6 +457,7 @@ impl GpuContext {
             timestamps,
             plane_stores,
             shared_uploads,
+            r16_planes,
             shader_f16,
             native_f16,
             subgroup_quads,
@@ -448,7 +467,7 @@ impl GpuContext {
             encoder_pipelines: Arc::default(),
             rgb_pipelines: RgbPipelines::default(),
             conceal_pipeline: ConcealPipeline::default(),
-            texture_idwt_pipelines: TextureIdwtPipelines::default(),
+            r16_plane_pipeline: R16PlanePipeline::default(),
             lost,
             uncaptured,
             turns: None,
@@ -545,8 +564,18 @@ impl GpuContext {
 
     /// Whether decoders on this context can write decoded planes into textures
     /// of `format`.
+    ///
+    /// [`PLANE_FORMAT`] is always supported. [`PLANE_FORMAT_R16`] requires
+    /// [`wgpu::Features::TEXTURE_FORMAT_16BIT_NORM`] and write-only storage
+    /// texture support on the device.
     pub fn supports_plane_format(&self, format: wgpu::TextureFormat) -> bool {
-        format == PLANE_FORMAT
+        if format == PLANE_FORMAT {
+            true
+        } else if format == PLANE_FORMAT_R16 {
+            self.r16_planes
+        } else {
+            false
+        }
     }
 
     /// Whether the device supports `SHADER_F16` for `f16` intermediate iDWT
@@ -619,23 +648,36 @@ impl GpuContext {
         self.conceal_pipeline.clone()
     }
 
-    /// Where the decoders find the texture-schedule inverse pipelines.
-    pub(crate) fn texture_idwt_pipelines(&self) -> TextureIdwtPipelines {
-        self.texture_idwt_pipelines.clone()
+    /// Where the decoders find the inverse transform pipeline for `r16unorm`
+    /// plane textures, which the first 16-bit plane decode builds.
+    pub(crate) fn r16_plane_pipeline(&self) -> R16PlanePipeline {
+        self.r16_plane_pipeline.clone()
     }
 }
 
-/// A context's texture-schedule inverse transform pipelines, shared by its
-/// decoders and built on first use.
+/// A context's inverse transform pipeline for 16-bit normalised plane textures
+/// (`r16unorm`), shared by its decoders and built on first use.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TextureIdwtPipelines {
+pub(crate) struct R16PlanePipeline {
+    buffer: Arc<Mutex<Option<Arc<Stage>>>>,
     quad_dequant: Arc<Mutex<Option<Arc<QuadStages>>>>,
+    quad_dequant_buffer: Arc<Mutex<Option<Arc<QuadStages>>>>,
     r8_texture: Arc<Mutex<Option<Arc<TextureStages>>>>,
+    texture: Arc<Mutex<Option<Arc<TextureStages>>>>,
     packed_texture: Arc<Mutex<Option<Arc<PackedTextureStages>>>>,
     texture_coarse: Arc<Mutex<Option<Arc<CoarseTextureStages>>>>,
 }
 
-impl TextureIdwtPipelines {
+impl R16PlanePipeline {
+    /// The buffer-schedule pipeline, compiled on `device` if it is not yet.
+    pub(crate) fn get_buffer(
+        &self,
+        device: &wgpu::Device,
+        shader_f16: bool,
+    ) -> Result<Arc<Stage>, GpuError> {
+        cached(&self.buffer, || idwt_planes_r16_stage(device, shader_f16))
+    }
+
     /// The quad-atlas dequantisation pipelines (`clear_blocks` and `main`).
     pub(crate) fn get_quad_dequant(
         &self,
@@ -645,6 +687,14 @@ impl TextureIdwtPipelines {
         cached(&self.quad_dequant, || {
             dequant_quads_tex_stages(device, subgroup_quads)
         })
+    }
+
+    /// The buffer-quad dequantisation pipelines (`clear_blocks` and `main`).
+    pub(crate) fn get_quad_dequant_buffer(
+        &self,
+        device: &wgpu::Device,
+    ) -> Result<Arc<QuadStages>, GpuError> {
+        cached(&self.quad_dequant_buffer, || dequant_quads_stages(device))
     }
     /// The texture-schedule pipelines storing 8-bit samples directly into
     /// `r8unorm` plane textures.
@@ -656,7 +706,33 @@ impl TextureIdwtPipelines {
         texture_wg128: bool,
     ) -> Result<Arc<TextureStages>, GpuError> {
         cached(&self.r8_texture, || {
-            idwt_texture_stages(device, shader_f16, subgroup_quads, texture_wg128)
+            idwt_texture_stages(
+                device,
+                PLANE_FORMAT,
+                shader_f16,
+                subgroup_quads,
+                texture_wg128,
+            )
+        })
+    }
+
+    /// The texture-schedule pipelines storing 16-bit samples directly into
+    /// `r16unorm` plane textures.
+    pub(crate) fn get_texture(
+        &self,
+        device: &wgpu::Device,
+        shader_f16: bool,
+        subgroup_quads: bool,
+        texture_wg128: bool,
+    ) -> Result<Arc<TextureStages>, GpuError> {
+        cached(&self.texture, || {
+            idwt_texture_stages(
+                device,
+                PLANE_FORMAT_R16,
+                shader_f16,
+                subgroup_quads,
+                texture_wg128,
+            )
         })
     }
 
@@ -723,6 +799,7 @@ pub(crate) fn subgroup_quads_of(min_size: u32, max_size: u32) -> bool {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ConcealPipeline {
     pyramid: Arc<Mutex<Option<Arc<Stage>>>>,
+    quads: Arc<Mutex<Option<Arc<Stage>>>>,
     quads_tex: Arc<Mutex<Option<Arc<Stage>>>>,
 }
 
@@ -732,9 +809,14 @@ impl ConcealPipeline {
         cached(&self.pyramid, || conceal_stage(device))
     }
 
-    /// The fast-path texture-atlas concealment pipeline, compiled lazily on first use.
-    pub(crate) fn get_quads_tex(&self, device: &wgpu::Device) -> Result<Arc<Stage>, GpuError> {
-        cached(&self.quads_tex, || conceal_quads_tex_stage(device))
+    /// The fast-path concealment pipeline, compiled lazily on first use.
+    pub(crate) fn get_quads(
+        &self,
+        device: &wgpu::Device,
+        atlas: bool,
+    ) -> Result<Arc<Stage>, GpuError> {
+        let slot = if atlas { &self.quads_tex } else { &self.quads };
+        cached(slot, || conceal_quads_stage(device, atlas))
     }
 }
 
@@ -768,6 +850,23 @@ fn stores_planes(adapter: &wgpu::Adapter) -> bool {
         && format
             .allowed_usages
             .contains(wgpu::TextureUsages::STORAGE_BINDING)
+        && format
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
+}
+
+/// Whether `adapter` supports 16-bit normalised plane textures (`r16unorm`)
+/// written from a compute shader and sampled or copied afterwards.
+fn supports_r16_planes(adapter: &wgpu::Adapter) -> bool {
+    let format = adapter.get_texture_format_features(PLANE_FORMAT_R16);
+    adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        && format.allowed_usages.contains(
+            wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        )
         && format
             .flags
             .contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)

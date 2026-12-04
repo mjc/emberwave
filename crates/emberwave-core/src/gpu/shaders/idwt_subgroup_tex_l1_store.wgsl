@@ -69,10 +69,10 @@ fn main(
 
     let row = tid >> 2u;
     let c = tid & 3u;
-    let is_plane = params.comps[z].is_plane == 1u;
-    if (is_plane) {
-        let pw = params.comps[z].plane_width;
-        let ph = params.comps[z].plane_height;
+    let comp = params.comps[z];
+    if (comp.is_plane == 1u) {
+        let pw = comp.plane_width;
+        let ph = comp.plane_height;
         let normed = Quads4(
             plane_norm(raw.q0),
             plane_norm(raw.q1),
@@ -83,15 +83,10 @@ fn main(
         let base_x = u32(tile_x) + 2u * c;
         let base_y = u32(tile_y) + 2u * row;
         let full_tile = (u32(tile_x) + 32u <= pw) && (u32(tile_y) + 32u <= ph);
-        let n_quads = 4u + min(pw, 0u);
-        for (var s = 0u; s < n_quads; s = s + 1u) {
-            let q = select(
-                select(quads.q0, quads.q1, s == 1u),
-                select(quads.q2, quads.q3, s == 3u),
-                s >= 2u,
-            );
-            store_plane_quad(z, base_x + 8u * s, base_y, full_tile, pw, ph, q);
-        }
+        store_plane_quad(z, base_x + 0u, base_y, full_tile, pw, ph, quads.q0);
+        store_plane_quad(z, base_x + 8u, base_y, full_tile, pw, ph, quads.q1);
+        store_plane_quad(z, base_x + 16u, base_y, full_tile, pw, ph, quads.q2);
+        store_plane_quad(z, base_x + 24u, base_y, full_tile, pw, ph, quads.q3);
     } else {
         store_ll_out(z, tile_x, tile_y, row, c, transpose_quads_4x4(c, raw));
     }
