@@ -341,6 +341,10 @@ struct IdwtStage {
 }
 
 /// How the planes of a decode into plane textures get there.
+///
+/// Always heap-allocated behind `Arc<PlaneFill>`, with `Store` as the common
+/// variant and `Copy` as the fallback path.
+#[allow(clippy::large_enum_variant)]
 enum PlaneFill {
     /// Copies of the packed planes (decision D41).
     Copy,
