@@ -24,16 +24,15 @@ use super::header::BlockHeader;
 /// Words in a block header.
 const HEADER_WORDS: usize = HEADER_BYTES / 4;
 
-/// The low bit of each of the eight 2-bit fields of a control word.
-const CONTROL_LOW_BITS: u16 = 0x5555;
-
 /// Bytes of bit-planes of an 8x8 block: one byte per plane of each subblock,
 /// `base` planes for every subblock plus the 2-bit field of each in the control
 /// word. The sum of the fields is the number of their low bits set plus twice
 /// the number of their high bits set.
 fn block8_plane_bytes(control_word: u16, qscale: u8) -> usize {
-    let extra = (control_word & CONTROL_LOW_BITS).count_ones()
-        + 2 * (control_word & !CONTROL_LOW_BITS).count_ones();
+    let x = u32::from(control_word);
+    let nibbles = (x & 0x3333) + ((x >> 2) & 0x3333);
+    let bytes = (nibbles + (nibbles >> 4)) & 0x0F0F;
+    let extra = (bytes + (bytes >> 8)) & 0x1F;
     extra as usize + SUBBLOCKS_PER_BLOCK8 * usize::from(qscale & QSCALE_PLANES_MASK)
 }
 
@@ -160,9 +159,14 @@ impl BlockStructure {
         if words < HEADER_WORDS {
             return Err(Error::BlockTooSmall { words });
         }
-        let size = words * 4;
         let ballot = u16::from_le_bytes([bytes[0], bytes[1]]);
+        Self::check_bytes_with_ballot(ballot, &bytes[..words * 4])
+    }
 
+    /// Checks a block whose header `ballot` and word-aligned `size` are already
+    /// known (`bytes.len() >= HEADER_BYTES` and multiple of 4).
+    pub(crate) fn check_bytes_with_ballot(ballot: u16, bytes: &[u8]) -> Result<(), Error> {
+        let size = bytes.len();
         let active = ballot.count_ones() as usize;
         let tables_end = HEADER_BYTES + active * (CONTROL_WORD_BYTES + QSCALE_BYTES);
         if tables_end > size {
@@ -172,17 +176,46 @@ impl BlockStructure {
             });
         }
 
+        if active == 0 {
+            return Ok(());
+        }
+        // Max bytes per active 8x8 block: 8 subblocks * (15 base + 3 extra) = 144.
+        if tables_end + active * 144 <= size {
+            return Ok(());
+        }
+
         let qscale_base = HEADER_BYTES + active * CONTROL_WORD_BYTES;
         let controls = &bytes[HEADER_BYTES..qscale_base];
         let qscales = &bytes[qscale_base..tables_end];
-        let planes_end = tables_end
-            + controls
-                .chunks_exact(CONTROL_WORD_BYTES)
-                .zip(qscales)
-                .map(|(control, &qscale)| {
-                    block8_plane_bytes(u16::from_le_bytes([control[0], control[1]]), qscale)
-                })
-                .sum::<usize>();
+        if active == 1 {
+            let planes_end = tables_end
+                + block8_plane_bytes(u16::from_le_bytes([controls[0], controls[1]]), qscales[0]);
+            if planes_end > size {
+                return Err(Error::BlockContentOverrun {
+                    needed: planes_end,
+                    available: size,
+                });
+            }
+            return Ok(());
+        }
+
+        let mut planes_end = tables_end;
+        let cw_chunks = controls.chunks_exact(8);
+        let qs_chunks = qscales.chunks_exact(4);
+        let cw_rem = cw_chunks.remainder();
+        let qs_rem = qs_chunks.remainder();
+        for (cw_bytes, qs_bytes) in cw_chunks.zip(qs_chunks) {
+            let cw = u64::from_le_bytes(cw_bytes.try_into().unwrap());
+            let qs = u32::from_le_bytes(qs_bytes.try_into().unwrap()) & 0x0F0F_0F0F;
+            let nibbles = (cw & 0x3333_3333_3333_3333) + ((cw >> 2) & 0x3333_3333_3333_3333);
+            let sum_bytes = (nibbles + (nibbles >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+            let extra = (sum_bytes.wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+            let base = ((qs.wrapping_mul(0x0101_0101) >> 24) as u8) as usize;
+            planes_end += extra + SUBBLOCKS_PER_BLOCK8 * base;
+        }
+        for (cw_bytes, qs) in cw_rem.chunks_exact(2).zip(qs_rem.iter().copied()) {
+            planes_end += block8_plane_bytes(u16::from_le_bytes([cw_bytes[0], cw_bytes[1]]), qs);
+        }
         if planes_end > size {
             return Err(Error::BlockContentOverrun {
                 needed: planes_end,

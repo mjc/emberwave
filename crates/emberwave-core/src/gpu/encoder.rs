@@ -808,11 +808,27 @@ impl Encoder {
             self.encode_rate_control(&mut encoder, queries);
             self.encode_packing(&mut encoder, queries);
             self.encode_read_back(&mut encoder, capacity_words);
+            let mut begin_cmd = None;
+            let mut end_cmd = None;
             if let Some(hooks) = after.hooks.as_deref_mut() {
+                begin_cmd = hooks.begin_record(&self.device);
                 hooks.record(&mut encoder);
+                end_cmd = hooks.end_record(&self.device);
                 hooks.before_submit(&self.queue);
             }
-            submit(&self.queue, turns.as_deref(), [encoder.finish()]);
+            if begin_cmd.is_some() || end_cmd.is_some() {
+                let mut cmds = Vec::with_capacity(3);
+                if let Some(cmd) = begin_cmd {
+                    cmds.push(cmd);
+                }
+                cmds.push(encoder.finish());
+                if let Some(cmd) = end_cmd {
+                    cmds.push(cmd);
+                }
+                submit(&self.queue, turns.as_deref(), cmds);
+            } else {
+                submit(&self.queue, turns.as_deref(), [encoder.finish()]);
+            }
         });
         after.submitted = submitted.is_ok();
         drop(after);

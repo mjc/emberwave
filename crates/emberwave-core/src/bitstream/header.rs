@@ -222,6 +222,10 @@ impl Header {
     /// an unknown `code`.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let (word0, word1) = read_words(bytes)?;
+        Self::from_parsed_words(word0, word1)
+    }
+
+    pub(crate) fn from_parsed_words(word0: u32, word1: u32) -> Result<Self, Error> {
         if (word0 >> 31) & 1 == 0 {
             return Ok(Self::Block(BlockHeader::from_words(word0, word1)));
         }

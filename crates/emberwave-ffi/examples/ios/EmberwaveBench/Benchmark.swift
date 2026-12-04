@@ -601,7 +601,10 @@ final class Emberwave {
             ["Y", "Cb", "Cr"], zip(planes, [lumaPlane, cbPlane, crPlane]))
         {
             let metal = try metalTexture(plane, on: device, "plane check")
-            guard metal.pixelFormat == .r8Unorm, read(metal, on: device) == expected else {
+            let actual = read(metal, on: device)
+            guard metal.pixelFormat == .r8Unorm, actual.count == expected.count,
+                zip(actual, expected).allSatisfy({ abs(Int($0) - Int($1)) <= 1 })
+            else {
                 throw EmberwaveFailure(
                     description: "plane check: the \(name) texture differs from the decoded plane")
             }

@@ -17,6 +17,7 @@
 #![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 
 mod context;
+mod cull;
 mod decoder;
 mod encoder;
 mod error;
@@ -34,6 +35,8 @@ pub use decoder::{
 };
 pub use encoder::{EncodeStageTimings, EncodeTimings, Encoder, TexturePicture};
 pub use error::GpuError;
+#[doc(hidden)]
+pub use resources::{CachedUmaAllocator, CachedUmaBuffer};
 
 // What the docs and the C API promise: a context is shared by threads, and
 // decoders and encoders move between them. In a browser wgpu's objects stay
@@ -52,9 +55,30 @@ const _: () = {
 pub mod shader_sources {
     /// Coefficient decoding and dequantisation.
     pub const DEQUANT: &str = include_str!("shaders/dequant.wgsl");
+    /// Fast dequantisation storing each quad in one rgba16float/rgba32float
+    /// atlas using subgroup prefix scans. Not among [`ALL`].
+    pub const DEQUANT_QUADS_TEX: &str = concat!(
+        include_str!("shaders/dequant_quads.wgsl"),
+        include_str!("shaders/dequant_publish_tex.wgsl"),
+        include_str!("shaders/dequant_main_subgroup.wgsl"),
+    );
+    /// Fast dequantisation storing each quad in one rgba16float/rgba32float
+    /// atlas without subgroup operations, for adapters lacking
+    /// `wgpu::Features::SUBGROUP`. Not among [`ALL`].
+    pub const DEQUANT_QUADS_TEX_PORTABLE: &str = concat!(
+        include_str!("shaders/dequant_quads.wgsl"),
+        include_str!("shaders/dequant_publish_tex.wgsl"),
+        include_str!("shaders/dequant_main_portable.wgsl"),
+    );
     /// The blocks of detail a frame drawn in part lacks, after the
     /// dequantisation (decision D66).
     pub const CONCEAL: &str = include_str!("shaders/conceal.wgsl");
+    /// Concealment of missing detail blocks on the fast texture-atlas path.
+    pub const CONCEAL_QUADS_TEX: &str = concat!(
+        include_str!("shaders/conceal_quads.wgsl"),
+        include_str!("shaders/dequant_publish_tex.wgsl"),
+        include_str!("shaders/conceal_quads_main.wgsl"),
+    );
     /// Inverse wavelet transform of one level, whose last level packs the
     /// planes into a buffer.
     pub const IDWT: &str = concat!(
@@ -67,6 +91,81 @@ pub mod shader_sources {
     /// not guarantee `r8unorm` storage textures.
     pub const IDWT_PLANES: &str = concat!(
         include_str!("shaders/idwt.wgsl"),
+        include_str!("shaders/idwt_planes.wgsl")
+    );
+    /// 64-thread inverse for the fast texture-schedule path (fine levels < 2).
+    /// Coefficients and lowpass images are rgba16float textures, and
+    /// overlap/output transposes use subgroup shuffles. Not among [`ALL`].
+    /// The subgroup size is a multiple of 4.
+    pub const IDWT_SUBGROUP_TEX: &str = include_str!("shaders/idwt_subgroup_tex.wgsl");
+    /// Level-1 64-thread inverse with `pack2x16float` workgroup memory (3280 B)
+    /// for `ll_out` and `mixed`. Not among [`ALL`].
+    pub const IDWT_SUBGROUP_TEX_L1: &str = include_str!("shaders/idwt_subgroup_tex_l1.wgsl");
+    /// Dedicated interior-only LL-only level-0 luma inverse shader with
+    /// fp16-packed compacted shared memory (`1680 B`).
+    pub const IDWT_PLANE_Y_LL: &str = include_str!("shaders/idwt_plane_y_ll.wgsl");
+    /// Dedicated interior-only full-detail level-0 luma inverse shader
+    /// (`tile_mode == 0`) with fp16-packed shared memory (`3280 B`).
+    pub const IDWT_PLANE_Y_FULL: &str = include_str!("shaders/idwt_plane_y_full.wgsl");
+    /// Direct `r8unorm` plane-store variants of the fine-level texture inverse
+    /// shaders. Compiled only when the adapter supports `r8unorm` storage writes.
+    pub const IDWT_SUBGROUP_TEX_R8: &str = concat!(
+        include_str!("shaders/idwt_subgroup_tex.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_subgroup_tex_store.wgsl"),
+    );
+    pub const IDWT_SUBGROUP_TEX_L1_R8: &str = concat!(
+        include_str!("shaders/idwt_subgroup_tex_l1.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_subgroup_tex_l1_store.wgsl"),
+    );
+    pub const IDWT_PLANE_Y_LL_R8: &str = concat!(
+        include_str!("shaders/idwt_plane_y_ll.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_plane_y_ll_store.wgsl"),
+    );
+    pub const IDWT_PLANE_Y_FULL_R8: &str = concat!(
+        include_str!("shaders/idwt_plane_y_full.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_plane_y_full_store.wgsl"),
+    );
+    /// Merged 64x32 `@workgroup_size(128)` fine-level texture inverse shaders
+    /// for 128-wide non-subgroup GPUs (such as PowerVR). Not among [`ALL`].
+    pub const IDWT_TEX_L1_WG128: &str = include_str!("shaders/idwt_tex_l1_wg128.wgsl");
+    pub const IDWT_PLANE_Y_LL_WG128: &str = include_str!("shaders/idwt_plane_y_ll_wg128.wgsl");
+    pub const IDWT_PLANE_Y_LH_WG128: &str = include_str!("shaders/idwt_plane_y_lh_wg128.wgsl");
+    pub const IDWT_PLANE_Y_FULL_WG128: &str = include_str!("shaders/idwt_plane_y_full_wg128.wgsl");
+    pub const IDWT_TEX_L1_WG128_R8: &str = concat!(
+        include_str!("shaders/idwt_tex_l1_wg128.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_tex_l1_wg128_store.wgsl"),
+    );
+    pub const IDWT_PLANE_Y_LL_WG128_R8: &str = concat!(
+        include_str!("shaders/idwt_plane_y_ll_wg128.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_plane_y_ll_wg128_store.wgsl"),
+    );
+    pub const IDWT_PLANE_Y_LH_WG128_R8: &str = concat!(
+        include_str!("shaders/idwt_plane_y_lh_wg128.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_plane_y_lh_wg128_store.wgsl"),
+    );
+    pub const IDWT_PLANE_Y_FULL_WG128_R8: &str = concat!(
+        include_str!("shaders/idwt_plane_y_full_wg128.wgsl"),
+        "\n",
+        include_str!("shaders/idwt_plane_y_full_wg128_store.wgsl"),
+    );
+    /// Full-precision coarse-level counterpart (levels >= 2) with rgba32float
+    /// storage and f32 workgroup memory. Not among [`ALL`].
+    pub const IDWT_SUBGROUP_TEX_F32: &str = include_str!("shaders/idwt_subgroup_tex_f32.wgsl");
+    /// Capability-gated `f16` intermediate variants for adapters with
+    /// [`wgpu::Features::SHADER_F16`].
+    pub const IDWT_F16: &str = concat!(
+        include_str!("shaders/idwt_f16.wgsl"),
+        include_str!("shaders/idwt_packed_f16.wgsl")
+    );
+    pub const IDWT_PLANES_F16: &str = concat!(
+        include_str!("shaders/idwt_f16.wgsl"),
         include_str!("shaders/idwt_planes.wgsl")
     );
     /// 8-bit YCbCr planes to RGB.
@@ -97,9 +196,36 @@ pub mod shader_sources {
         include_str!("shaders/pack.wgsl")
     );
 
+    /// Rewrites a fine-level texture inverse shader to store workgroup pairs
+    /// as native `vec2<f16>` with `enable f16;`.
+    #[doc(hidden)]
+    pub fn texture_shader_with_native_f16(source: &str, count: usize) -> String {
+        super::pipelines::texture_shader_with_native_f16(source, count)
+    }
+
+    /// Rewrites a 32x32 128-thread texture inverse shader to store workgroup
+    /// pairs as native `vec2<f16>` with `enable f16;`.
+    #[doc(hidden)]
+    pub fn texture_shader_wg128_with_native_f16(source: &str) -> String {
+        super::pipelines::texture_shader_wg128_with_native_f16(source)
+    }
+
+    /// Derives the coarse-level (`>= 2`) 32x32 128-thread texture inverse shader.
+    #[doc(hidden)]
+    pub fn texture_shader_wg128_coarse(shader_f16: bool) -> String {
+        super::pipelines::texture_shader_wg128_coarse(shader_f16)
+    }
+
+    /// Rewrites a texture inverse shader to drop `subgroupShuffleXor` and write
+    /// each thread's four contiguous output quads directly.
+    #[doc(hidden)]
+    pub fn texture_shader_without_subgroups(source: &str) -> String {
+        super::pipelines::texture_shader_without_subgroups(source)
+    }
+
     /// Every shader, by name, with its compute entry points.
     pub const ALL: [(&str, &str, &[&str]); 11] = [
-        ("dequant", DEQUANT, &["main"]),
+        ("dequant", DEQUANT, &["clear_blocks", "main"]),
         ("conceal", CONCEAL, &["main"]),
         ("idwt", IDWT, &["main"]),
         ("yuv2rgb", YUV2RGB, &["main"]),

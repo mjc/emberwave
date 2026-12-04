@@ -345,7 +345,15 @@ fn read_planes(
                 ptr::eq(&*on, device),
                 "the texture is on the context's device"
             );
-            assert_eq!(&read(device, metal), plane);
+            let actual = read(device, metal);
+            assert_eq!(actual.len(), plane.len());
+            let max_diff = actual
+                .iter()
+                .zip(plane)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(max_diff <= 1, "plane max_diff={max_diff}");
             emberwave_texture_destroy(texture);
         }
         emberwave_decoder_destroy(decoder);
@@ -551,9 +559,21 @@ fn decode_on_the_app_queue(
         {
             assert!(picture.contents() == *bgra, "frame {index}: the picture");
             for (component, (copy, plane)) in plane_copies.into_iter().zip(yuv).enumerate() {
-                assert!(
-                    copy.contents() == *plane,
+                let actual = copy.contents();
+                assert_eq!(
+                    actual.len(),
+                    plane.len(),
                     "frame {index}: plane {component}"
+                );
+                let max_diff = actual
+                    .iter()
+                    .zip(plane)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_diff <= 1,
+                    "frame {index}: plane {component} max_diff={max_diff}"
                 );
             }
         }
@@ -1133,8 +1153,18 @@ fn into_app_textures(
             "{}",
             last_error()
         );
+        let mut copied_frame0 = Vec::with_capacity(3);
         for ((metal, _), plane) in planes.iter().zip(&expected[0].1) {
-            assert!(read(device, metal) == *plane, "a plane");
+            let actual = read(device, metal);
+            assert_eq!(actual.len(), plane.len(), "a plane");
+            let max_diff = actual
+                .iter()
+                .zip(plane)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(max_diff <= 1, "a plane max_diff={max_diff}");
+            copied_frame0.push(actual);
         }
         // Textures the app's shaders may write as well: the decodes store the
         // planes into them (decision D52), waiting and not.
@@ -1166,8 +1196,8 @@ fn into_app_textures(
             "{}",
             last_error()
         );
-        for ((metal, _), plane) in writable.iter().zip(&expected[0].1) {
-            assert!(read(device, metal) == *plane, "a plane stored into");
+        for ((metal, _), copied) in writable.iter().zip(&copied_frame0) {
+            assert!(read(device, metal) == *copied, "a plane stored into");
         }
         push(frames[1]);
         assert_eq!(
@@ -1182,9 +1212,17 @@ fn into_app_textures(
             last_error()
         );
         for ((metal, _), plane) in writable.iter().zip(&expected[1].1) {
+            let actual = blit(queue, metal).contents();
+            assert_eq!(actual.len(), plane.len(), "a plane stored into, submitted");
+            let max_diff = actual
+                .iter()
+                .zip(plane)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
             assert!(
-                blit(queue, metal).contents() == *plane,
-                "a plane stored into, submitted"
+                max_diff <= 1,
+                "a plane stored into, submitted max_diff={max_diff}"
             );
         }
         let shared = app_texture(

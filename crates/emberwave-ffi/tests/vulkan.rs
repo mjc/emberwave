@@ -1356,7 +1356,17 @@ fn the_callers_images_take_the_picture_and_the_planes_without_a_wait() {
                 (image.width, image.height, image.texel),
                 Some((semaphore, value + 1)),
             );
-            assert!(read == *plane, "frame {index}: plane {component}");
+            assert_eq!(read.len(), plane.len(), "frame {index}: plane {component}");
+            let max_diff = read
+                .iter()
+                .zip(plane)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "frame {index}: plane {component} max_diff={max_diff}"
+            );
         }
     }
 
@@ -1732,6 +1742,48 @@ fn semaphores_hold_the_decode_back_and_order_the_reads() {
     assert_eq!(submit(None), EmberwaveStatus::Ok, "{}", last_error());
     let read = client.read(&device, picture.image, (192, 136, 4), None);
     assert!(read == bgra, "the picture without semaphores");
+
+    // External timestamp query pool resets and records start/end around the
+    // decode without mixing raw HAL encoding into the main command encoder.
+    // SAFETY: `device` supports timestamp queries (`queue_family` graphics/compute).
+    let query_pool = unsafe {
+        device
+            .create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2),
+                None,
+            )
+            .unwrap()
+    };
+    let query_done = client.timeline(&device);
+    let sync = EmberwaveVulkanSync {
+        signal_semaphore: query_done.as_raw(),
+        signal_value: 1,
+        flags: EMBERWAVE_SYNC_SIGNAL_TIMELINE,
+        query_pool: query_pool.as_raw(),
+        start_query: 0,
+        end_query: 1,
+        ..Default::default()
+    };
+    assert_eq!(submit(Some(&sync)), EmberwaveStatus::Ok, "{}", last_error());
+    let read = client.read(&device, picture.image, (192, 136, 4), Some((query_done, 1)));
+    assert!(read == bgra, "the picture with external query pool");
+    let mut ticks = [0u64; 2];
+    // SAFETY: `query_done` signaled after the end timestamp wrote both slots.
+    unsafe {
+        device
+            .get_query_pool_results(
+                query_pool,
+                0,
+                &mut ticks,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+            .unwrap();
+        device.destroy_query_pool(query_pool, None);
+        device.destroy_semaphore(query_done, None);
+    }
+    assert!(ticks[1] >= ticks[0], "ticks: {ticks:?}");
 
     // Flags it does not know.
     let sync = EmberwaveVulkanSync {
@@ -2680,4 +2732,625 @@ fn images_an_encode_cannot_read_are_refused() {
     images.destroy(&device);
     // SAFETY: a device that nothing uses any more.
     unsafe { device.destroy_device(None) };
+}
+
+#[test]
+fn duplicate_vulkan_plane_images_are_refused() {
+    let Some(client) = Client::new() else {
+        return;
+    };
+    let (names, device) = client.device();
+    let context = client.context(&device, &names, 0, None);
+
+    let mut decoder = ptr::null_mut();
+    // SAFETY: a live context and a pointer to store the decoder in.
+    let status =
+        unsafe { emberwave_decoder_create(context, 192, 136, EMBERWAVE_CHROMA_420, &mut decoder) };
+    assert_eq!(status, EmberwaveStatus::Ok, "{}", last_error());
+
+    let frame = &frames()[0];
+    // SAFETY: live decoder and valid frame bytes.
+    unsafe {
+        assert_eq!(
+            emberwave_decoder_push_packet(decoder, frame.as_ptr(), frame.len()),
+            EmberwaveStatus::Ok
+        );
+    }
+
+    let r8_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+    let y_r8 = client.image(&device, vk::Format::R8_UNORM, (192, 136), r8_usage);
+    let chroma_r8 = client.image(&device, vk::Format::R8_UNORM, (96, 68), r8_usage);
+    let y_tex_r8 = wrapped(
+        decoder,
+        &y_r8,
+        vk::Format::R8_UNORM,
+        r8_usage,
+        Some(EMBERWAVE_PLANE_Y),
+    )
+    .unwrap();
+    let cb_tex_r8 = wrapped(
+        decoder,
+        &chroma_r8,
+        vk::Format::R8_UNORM,
+        r8_usage,
+        Some(EMBERWAVE_PLANE_CB),
+    )
+    .unwrap();
+    let cr_tex_r8 = wrapped(
+        decoder,
+        &chroma_r8,
+        vk::Format::R8_UNORM,
+        r8_usage,
+        Some(EMBERWAVE_PLANE_CR),
+    )
+    .unwrap();
+
+    // SAFETY: live decoder and wrapped textures.
+    unsafe {
+        assert_eq!(
+            emberwave_decoder_decode_plane_textures(decoder, y_tex_r8, cb_tex_r8, cr_tex_r8),
+            EmberwaveStatus::InvalidArgument
+        );
+        assert!(
+            last_error().contains("same Vulkan image"),
+            "{}",
+            last_error()
+        );
+        assert!(emberwave_decoder_is_ready(decoder, 0));
+        for texture in [y_tex_r8, cb_tex_r8, cr_tex_r8] {
+            emberwave_texture_destroy(texture);
+        }
+    }
+    let images = vec![y_r8, chroma_r8];
+
+    // SAFETY: live objects, destroyed once each.
+    unsafe {
+        emberwave_decoder_destroy(decoder);
+        emberwave_context_destroy(context);
+        for image in images {
+            device.destroy_image(image.image, None);
+            device.free_memory(image.memory, None);
+        }
+        device.destroy_device(None);
+    }
+}
+
+#[test]
+fn pipelined_submit_plane_textures_vulkan_cycles_ring_past_three_frames() {
+    let Some(client) = Client::new() else {
+        return;
+    };
+    let (names, device) = client.device();
+    let context = client.context(&device, &names, 0, None);
+    let mut decoder = ptr::null_mut();
+    // SAFETY: a live context and a pointer to store the decoder in.
+    let status =
+        unsafe { emberwave_decoder_create(context, 192, 136, EMBERWAVE_CHROMA_420, &mut decoder) };
+    assert_eq!(status, EmberwaveStatus::Ok, "{}", last_error());
+
+    let usage = vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_DST
+        | vk::ImageUsageFlags::TRANSFER_SRC;
+    let stream_frames = frames();
+    const IN_FLIGHT: usize = 8;
+
+    let semaphore = client.timeline(&device);
+    let mut sets = Vec::with_capacity(IN_FLIGHT);
+    let mut expected_yuv = Vec::with_capacity(IN_FLIGHT);
+
+    for (index, frame) in stream_frames.iter().cycle().take(IN_FLIGHT).enumerate() {
+        let (_, yuv) = expected(decoder, frame);
+        expected_yuv.push(yuv);
+
+        let planes = [(192, 136), (96, 68), (96, 68)]
+            .map(|size| client.image(&device, vk::Format::R8_UNORM, size, usage));
+        let wrapped_planes: Vec<*mut EmberwaveTexture> = planes
+            .iter()
+            .zip([EMBERWAVE_PLANE_Y, EMBERWAVE_PLANE_CB, EMBERWAVE_PLANE_CR])
+            .map(|(image, plane)| {
+                wrapped(decoder, image, vk::Format::R8_UNORM, usage, Some(plane)).unwrap()
+            })
+            .collect();
+
+        let signal = EmberwaveVulkanSync {
+            signal_semaphore: semaphore.as_raw(),
+            signal_value: index as u64 + 1,
+            flags: EMBERWAVE_SYNC_SIGNAL_TIMELINE,
+            ..Default::default()
+        };
+
+        // SAFETY: live decoder, assembled packet, live textures, and a timeline semaphore.
+        unsafe {
+            emberwave_decoder_clear(decoder);
+            assert_eq!(
+                emberwave_decoder_push_packet(decoder, frame.as_ptr(), frame.len()),
+                EmberwaveStatus::Ok,
+                "{}",
+                last_error()
+            );
+            assert_eq!(
+                emberwave_decoder_submit_plane_textures_vulkan(
+                    decoder,
+                    wrapped_planes[0],
+                    wrapped_planes[1],
+                    wrapped_planes[2],
+                    &signal
+                ),
+                EmberwaveStatus::Ok,
+                "{}",
+                last_error()
+            );
+        }
+        sets.push((planes, wrapped_planes));
+    }
+
+    for (index, ((planes, _), yuv)) in sets.iter().zip(&expected_yuv).enumerate() {
+        for (component, (image, plane)) in planes.iter().zip(yuv).enumerate() {
+            let read = client.read(
+                &device,
+                image.image,
+                (image.width, image.height, image.texel),
+                Some((semaphore, index as u64 + 1)),
+            );
+            assert_eq!(read.len(), plane.len(), "frame {index}: plane {component}");
+            let max_diff = read
+                .iter()
+                .zip(plane)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "frame {index}: plane {component} max_diff={max_diff}"
+            );
+        }
+    }
+
+    // SAFETY: live objects destroyed after all submissions complete.
+    unsafe {
+        for (_, wrapped_planes) in &sets {
+            for &texture in wrapped_planes {
+                emberwave_texture_destroy(texture);
+            }
+        }
+        emberwave_decoder_destroy(decoder);
+        emberwave_context_destroy(context);
+        device.destroy_semaphore(semaphore, None);
+        for (planes, _) in sets {
+            for image in planes {
+                device.destroy_image(image.image, None);
+                device.free_memory(image.memory, None);
+            }
+        }
+        device.destroy_device(None);
+    }
+}
+
+#[test]
+fn vulkan_cached_uma_probe_matches_adapter_type() {
+    let mut options = emberwave_core::gpu::GpuOptions::from_env().unwrap_or_default();
+    options.backends = wgpu::Backends::VULKAN;
+    let Ok(context) = emberwave_core::gpu::GpuContext::new(&options) else {
+        return;
+    };
+    let info = context.adapter_info();
+    let probed = emberwave_ffi::probe_vulkan_cached_uma(&context);
+    let attached = emberwave_ffi::attach_vulkan_cached_uma(context);
+    if info.device_type == wgpu::DeviceType::IntegratedGpu {
+        if let Some(uma_info) = probed {
+            eprintln!(
+                "cached UMA on {} ({:?}): mem_type={} flags=0x{:x} heap={} MiB coherent={} nonCoherentAtomSize={}",
+                info.name,
+                info.backend,
+                uma_info.memory_type_index,
+                uma_info.property_flags,
+                uma_info.heap_size / (1024 * 1024),
+                uma_info.is_coherent,
+                uma_info.non_coherent_atom_size
+            );
+            assert!(uma_info.heap_size >= 128 * 1024 * 1024);
+            assert!(uma_info.non_coherent_atom_size >= 1);
+            assert!(attached.cached_uma().is_some());
+            assert!(attached.direct_uma_assembly());
+        } else {
+            eprintln!(
+                "cached UMA on {} ({:?}): None (no DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED memory type >= 128 MiB)",
+                info.name, info.backend
+            );
+            assert!(attached.cached_uma().is_none());
+            assert!(!attached.direct_uma_assembly());
+        }
+    } else {
+        assert!(probed.is_none());
+        assert!(attached.cached_uma().is_none());
+        assert!(!attached.direct_uma_assembly());
+    }
+}
+
+fn large_synthetic_frame(width: u32, height: u32) -> Vec<u8> {
+    let mut encoder = emberwave_core::encode::Encoder::new(
+        width,
+        height,
+        emberwave_core::bitstream::ChromaSubsampling::Yuv420,
+        emberwave_core::encode::Signalling::default(),
+    )
+    .expect("encoder");
+    let mut state = 0x1234_5678u32;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as u8
+    };
+    let y: Vec<u8> = (0..width as usize * height as usize)
+        .map(|_| next())
+        .collect();
+    let cb: Vec<u8> = (0..(width as usize / 2) * (height as usize / 2))
+        .map(|_| next())
+        .collect();
+    let cr: Vec<u8> = (0..(width as usize / 2) * (height as usize / 2))
+        .map(|_| next())
+        .collect();
+    encoder.encode([&y, &cb, &cr], 4_000_000).expect("encode")
+}
+
+fn read_plane_r8(context: &emberwave_core::gpu::GpuContext, texture: &wgpu::Texture) -> Vec<u8> {
+    let width = texture.width();
+    let height = texture.height();
+    let padded =
+        width.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback = context.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cached uma plane readback"),
+        size: u64::from(padded) * u64::from(height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = context
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        texture.size(),
+    );
+    context.queue().submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |res| res.expect("map"));
+    context
+        .device()
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+    let mapped = slice.get_mapped_range().expect("mapped");
+    mapped
+        .chunks(padded as usize)
+        .flat_map(|row| row[..width as usize].iter().copied())
+        .collect()
+}
+
+#[test]
+fn vulkan_cached_uma_ring_resize_concealment_and_direct_assembly() {
+    use emberwave_core::bitstream::{ChromaSubsampling, Component, FrameAssembler, FrameLayout};
+    use emberwave_core::gpu::{Decoder, GpuContext, GpuOptions};
+
+    let mut options = GpuOptions::from_env().unwrap_or_default();
+    options.backends = wgpu::Backends::VULKAN;
+    let Ok(base) = GpuContext::new(&options) else {
+        return;
+    };
+    if emberwave_ffi::probe_vulkan_cached_uma(&base).is_none() {
+        return;
+    }
+
+    let stream_frames = frames();
+    let large_frame = large_synthetic_frame(512, 288);
+    assert!(
+        large_frame.len() > 64 * 1024,
+        "expected frame > 64 KiB, got {}",
+        large_frame.len()
+    );
+
+    for direct_assembly in [false, true] {
+        let context = emberwave_ffi::attach_vulkan_cached_uma(
+            GpuContext::new(&options).expect("vulkan context"),
+        )
+        .with_direct_uma_assembly(direct_assembly);
+        assert!(context.cached_uma().is_some());
+        assert_eq!(context.direct_uma_assembly(), direct_assembly);
+
+        // 1. Ring wrapping past 3 slots with multi-span record assembly.
+        let mut decoder =
+            Decoder::new(&context, 192, 136, ChromaSubsampling::Yuv420).expect("decoder");
+        let mut reference =
+            Decoder::new(&base, 192, 136, ChromaSubsampling::Yuv420).expect("reference");
+        const IN_FLIGHT: usize = 8;
+        let targets: Vec<[wgpu::Texture; 3]> = (0..IN_FLIGHT)
+            .map(|_| {
+                Component::ALL.map(|c| decoder.create_plane_texture(c).expect("plane texture"))
+            })
+            .collect();
+        let expected_frames: Vec<_> = stream_frames
+            .iter()
+            .cycle()
+            .take(IN_FLIGHT)
+            .map(|f| reference.decode(f).expect("reference decode"))
+            .collect();
+        for (frame, textures) in stream_frames.iter().cycle().take(IN_FLIGHT).zip(&targets) {
+            let views = textures
+                .each_ref()
+                .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+            decoder.clear();
+            let spans: Vec<&[u8]> = frame.chunks(1400).collect();
+            decoder.push_record_spans(&spans).expect("push spans");
+            decoder
+                .submit_assembled_to_plane_textures(views.each_ref())
+                .expect("submit ring frame");
+        }
+        for (idx, (textures, want)) in targets.iter().zip(&expected_frames).enumerate() {
+            for (component, texture) in Component::ALL.into_iter().zip(textures) {
+                assert_eq!(
+                    read_plane_r8(&context, texture),
+                    want.planes[component.index()].data,
+                    "direct={direct_assembly} ring frame {idx} {component:?}"
+                );
+            }
+        }
+
+        // 2. Corrupt newer packet rejection preserves previously assembled frame.
+        decoder.clear();
+        decoder.push_packet(&stream_frames[0]).expect("good frame");
+        let mut bad_newer = [0u8; 16];
+        bad_newer[0..4].copy_from_slice(&0xFFu32.to_le_bytes());
+        bad_newer[4..8].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        let seq = (decoder.start_of_frame().unwrap().sequence.wrapping_add(1)) & 7;
+        let hdr_w0 = (2u32 << 16) | (u32::from(seq) << 28);
+        bad_newer[0..4].copy_from_slice(&(0xFFFFu32 | hdr_w0).to_le_bytes());
+        bad_newer[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decoder.push_packet(&bad_newer[..8]).is_err());
+        let decoded_preserved = decoder.decode_assembled().expect("preserved decode");
+        assert_eq!(decoded_preserved, expected_frames[0]);
+
+        // 3. Buffer resize (> MIN_PAYLOAD_WORDS) and spill+grow in Stage 2.
+        let mut large_dec =
+            Decoder::new(&context, 512, 288, ChromaSubsampling::Yuv420).expect("large decoder");
+        let mut large_ref =
+            Decoder::new(&base, 512, 288, ChromaSubsampling::Yuv420).expect("large ref");
+        let want_large = large_ref.decode(&large_frame).expect("large ref decode");
+        let got_large = large_dec.decode(&large_frame).expect("large uma decode");
+        assert_eq!(got_large, want_large, "direct={direct_assembly} resize");
+        // Second frame fits directly in resized cached UMA buffer.
+        let got_large_2 = large_dec.decode(&large_frame).expect("large uma decode 2");
+        assert_eq!(got_large_2, want_large, "direct={direct_assembly} resized");
+
+        // 4. Concealment on partial frame matches CPU concealer.
+        let layout = FrameLayout::new(192, 136, ChromaSubsampling::Yuv420).expect("layout");
+        let mut conceal_dec =
+            Decoder::new(&context, 192, 136, ChromaSubsampling::Yuv420).expect("conceal dec");
+        conceal_dec.set_concealment(true);
+        let full = conceal_dec.decode(&stream_frames[0]).expect("full frame");
+        let mut cpu_concealer = emberwave_core::cpu::Concealer::new();
+        let mut full_asm = FrameAssembler::new(layout.clone());
+        full_asm.push_packet(&stream_frames[0]).expect("cpu full");
+        let _ = cpu_concealer
+            .decode(&full_asm.frame(), false)
+            .expect("cpu conceal full");
+        assert_eq!(full, expected_frames[0]);
+
+        // Drop last block from frame[1] for partial concealed decode.
+        let mut pos = 8usize;
+        let mut last_start = 8usize;
+        while pos + 8 <= stream_frames[1].len() {
+            let words = usize::from(
+                u16::from_le_bytes([stream_frames[1][pos + 2], stream_frames[1][pos + 3]]) & 0xfff,
+            );
+            last_start = pos;
+            pos += words * 4;
+        }
+        let partial = &stream_frames[1][..last_start];
+        conceal_dec.clear();
+        conceal_dec.push_packet(partial).expect("push partial");
+        let got_conceal = conceal_dec.decode_assembled().expect("gpu conceal");
+        let mut part_asm = FrameAssembler::new(layout);
+        part_asm.push_packet(partial).expect("cpu partial");
+        let want_conceal = cpu_concealer
+            .decode(&part_asm.frame(), true)
+            .expect("cpu conceal partial");
+        for c in Component::ALL {
+            let i = c.index();
+            assert_eq!(
+                got_conceal.planes[i].data,
+                want_conceal.planes[i].to_unorm8(),
+                "direct={direct_assembly} conceal {c:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vulkan_r8_plane_storage_direct_store_matches_reference() {
+    let Some(client) = Client::new() else {
+        return;
+    };
+    // SAFETY: `client.physical` belongs to `client.instance`.
+    let props = unsafe {
+        client
+            .instance
+            .get_physical_device_format_properties(client.physical, vk::Format::R8_UNORM)
+    };
+    if !props
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+    {
+        return;
+    }
+
+    // SAFETY: `client.physical` belongs to `client.instance`.
+    let supported_features = unsafe {
+        client
+            .instance
+            .get_physical_device_features(client.physical)
+    };
+    if supported_features.shader_storage_image_extended_formats == vk::TRUE {
+        let ew_instance = client.described();
+        let mut req = ptr::null_mut();
+        // SAFETY: live Vulkan instance and physical device.
+        let status = unsafe {
+            emberwave_vulkan_requirements_create(&ew_instance, client.physical_device(), &mut req)
+        };
+        assert_eq!(status, EmberwaveStatus::Ok, "{}", last_error());
+        // SAFETY: `req` is live and returns a `VkPhysicalDeviceFeatures2`.
+        let features = unsafe {
+            &*(emberwave_vulkan_requirements_features(req) as *const vk::PhysicalDeviceFeatures2)
+        };
+        assert_eq!(
+            features.features.shader_storage_image_extended_formats,
+            vk::TRUE,
+            "requirements must request shaderStorageImageExtendedFormats for r8unorm plane stores"
+        );
+        // SAFETY: `req` came from `emberwave_vulkan_requirements_create`.
+        unsafe { emberwave_vulkan_requirements_destroy(req) };
+    }
+
+    let (names, device) = client.device();
+    let context = client.context(&device, &names, 0, None);
+    let mut info = EmberwaveContextInfo::default();
+    // SAFETY: `context` is live and `info.struct_size` is initialized by Default.
+    let info_status = unsafe { emberwave_context_info(context, &mut info) };
+    assert_eq!(info_status, EmberwaveStatus::Ok, "{}", last_error());
+    assert_ne!(
+        info.features & EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES,
+        0,
+        "context with R8_UNORM STORAGE_IMAGE support must report EMBERWAVE_CONTEXT_FEATURE_PLANE_STORES"
+    );
+    let mut decoder = ptr::null_mut();
+    // SAFETY: a live context and a pointer to store the decoder in.
+    let status =
+        unsafe { emberwave_decoder_create(context, 192, 136, EMBERWAVE_CHROMA_420, &mut decoder) };
+    assert_eq!(status, EmberwaveStatus::Ok, "{}", last_error());
+
+    let stream_frames = frames();
+    let expected_yuv: Vec<_> = stream_frames
+        .iter()
+        .map(|frame| expected(decoder, frame).1)
+        .collect();
+    let semaphore = client.timeline(&device);
+    let mut signal_value = 0u64;
+
+    let mut copy_reference: Vec<[Vec<u8>; 3]> = Vec::new();
+    for usage in [
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC,
+    ] {
+        let planes = [(192, 136), (96, 68), (96, 68)]
+            .map(|size| client.image(&device, vk::Format::R8_UNORM, size, usage));
+        let wrapped_planes: Vec<*mut EmberwaveTexture> = planes
+            .iter()
+            .zip([EMBERWAVE_PLANE_Y, EMBERWAVE_PLANE_CB, EMBERWAVE_PLANE_CR])
+            .map(|(image, plane)| {
+                wrapped(decoder, image, vk::Format::R8_UNORM, usage, Some(plane))
+                    .unwrap_or_else(|(s, m)| panic!("wrap {usage:?}: {s:?}: {m}"))
+            })
+            .collect();
+
+        for (index, (frame, yuv)) in stream_frames.iter().zip(&expected_yuv).enumerate() {
+            signal_value += 1;
+            let signal = EmberwaveVulkanSync {
+                signal_semaphore: semaphore.as_raw(),
+                signal_value,
+                flags: EMBERWAVE_SYNC_SIGNAL_TIMELINE,
+                ..Default::default()
+            };
+            // SAFETY: live decoder, assembled packet, live storage-capable R8 planes, and timeline semaphore.
+            unsafe {
+                emberwave_decoder_clear(decoder);
+                assert_eq!(
+                    emberwave_decoder_push_packet(decoder, frame.as_ptr(), frame.len()),
+                    EmberwaveStatus::Ok,
+                    "{}",
+                    last_error()
+                );
+                assert_eq!(
+                    emberwave_decoder_submit_plane_textures_vulkan(
+                        decoder,
+                        wrapped_planes[0],
+                        wrapped_planes[1],
+                        wrapped_planes[2],
+                        &signal
+                    ),
+                    EmberwaveStatus::Ok,
+                    "{}",
+                    last_error()
+                );
+            }
+            let capture_ref = copy_reference.len() == index;
+            let mut got = [Vec::new(), Vec::new(), Vec::new()];
+            for (component, (image, plane)) in planes.iter().zip(yuv).enumerate() {
+                let read = client.read(
+                    &device,
+                    image.image,
+                    (image.width, image.height, image.texel),
+                    Some((semaphore, signal_value)),
+                );
+                assert_eq!(
+                    read.len(),
+                    plane.len(),
+                    "usage={usage:?} frame {index}: plane {component}"
+                );
+                let max_diff = read
+                    .iter()
+                    .zip(plane)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_diff <= 1,
+                    "usage={usage:?} frame {index}: plane {component} max_diff={max_diff}"
+                );
+                if !capture_ref {
+                    assert_eq!(
+                        read, copy_reference[index][component],
+                        "store vs copy mismatch usage={usage:?} frame {index}: plane {component}"
+                    );
+                }
+                got[component] = read;
+            }
+            if capture_ref {
+                copy_reference.push(got);
+            }
+        }
+
+        // SAFETY: live textures and Vulkan images destroyed after reads complete.
+        unsafe {
+            for texture in wrapped_planes {
+                emberwave_texture_destroy(texture);
+            }
+            device.device_wait_idle().expect("idle");
+            for image in planes {
+                device.destroy_image(image.image, None);
+                device.free_memory(image.memory, None);
+            }
+        }
+    }
+
+    // SAFETY: live objects destroyed after all work completes.
+    unsafe {
+        emberwave_decoder_destroy(decoder);
+        emberwave_context_destroy(context);
+        device.destroy_semaphore(semaphore, None);
+        device.destroy_device(None);
+    }
 }

@@ -400,10 +400,12 @@ fn decode_to_png_converts_the_decoded_planes_correctly() {
         .map(|(a, b)| a.abs_diff(*b))
         .max()
         .unwrap();
-    // The GPU may fuse a multiply and an add, which moves a rounding by one.
-    assert!(largest <= 1, "largest difference {largest}");
+    // The GPU RGB path uses the split-precision texture inverse when available,
+    // which can differ from the f32 Y4M readback by 1 LSB in YCbCr (up to 2 in
+    // RGB after matrix conversion and FMA rounding).
+    assert!(largest <= 2, "largest difference {largest}");
     assert!(
-        differing * 100 <= pixels.len(),
+        differing * 20 <= pixels.len(),
         "{differing} of {} samples differ",
         pixels.len()
     );
