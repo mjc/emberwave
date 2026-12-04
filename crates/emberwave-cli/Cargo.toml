@@ -12,6 +12,7 @@ categories = ["multimedia::video", "command-line-utilities"]
 
 [dependencies]
 emberwave-core.workspace = true
+emberwave-ffi.workspace = true
 clap.workspace = true
 png.workspace = true
 # For pictures in textures (bench-encode --textures).
